@@ -6,8 +6,8 @@ DB_PATH = os.environ.get("DB_PATH", "bot_data/bot.db")
 
 
 class Database:
-    def __init__(self):
-        self._db_path = DB_PATH
+    def __init__(self, db_path=None):
+        self._db_path = db_path or DB_PATH
         self._lock = None  # thread safety
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -45,10 +45,11 @@ class Database:
                 CREATE TABLE IF NOT EXISTS cycle_participants (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     cycle_id INTEGER NOT NULL,
-                    telegram_user_id BIGINT UNIQUE NOT NULL,
+                    telegram_user_id BIGINT NOT NULL,
                     username TEXT,
                     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (cycle_id) REFERENCES cycles(id) ON DELETE CASCADE
+                    FOREIGN KEY (cycle_id) REFERENCES cycles(id) ON DELETE CASCADE,
+                    UNIQUE(cycle_id, telegram_user_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS pair_history (

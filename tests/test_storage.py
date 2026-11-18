@@ -1,206 +1,249 @@
-import asyncio
 import os
-from contextlib import contextmanager
 
 
 TEST_DB = "/tmp/test_random_coffee.db"
 
 
-@contextmanager
-def _isolated_test_db():
-    """Ensure a clean DB for each test."""
+def _cleanup_db():
     if os.path.exists(TEST_DB):
         os.remove(TEST_DB)
 
+
+def _setup_db():
+    _cleanup_db()
     from storage import Database as StorageDB
-    db = StorageDB()
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(db.initialize())
-        yield db
-    finally:
-        loop.close()
-        if os.path.exists(TEST_DB):
-            os.remove(TEST_DB)
+    db = StorageDB(TEST_DB)
+    db.initialize()
+    return db
 
 
 class TestDatabaseInitialization:
     def test_initializes_tables(self):
-        with _isolated_test_db() as db:
-            assert db is not None
+        db = _setup_db()
+        assert db is not None
+        _cleanup_db()
 
     def test_can_add_participant_to_new_cycle(self):
-        with _isolated_test_db() as db:
-            new_num = db.increment_cycle_number()
-            assert new_num == 1
+        db = _setup_db()
 
-            success = db.add_participant(1, 12345, "test_user")
-            assert success is True
+        new_num = db.increment_cycle_number()
+        assert new_num == 1
 
-            participants = db.get_participants(1)
-            assert len(participants) == 1
-            assert participants[0]["telegram_user_id"] == 12345
-            assert participants[0]["username"] == "test_user"
+        success = db.add_participant(1, 12345, "test_user")
+        assert success is True
+
+        participants = db.get_participants(1)
+        assert len(participants) == 1
+        assert participants[0]["telegram_user_id"] == 12345
+        assert participants[0]["username"] == "test_user"
+
+        _cleanup_db()
 
 
 class TestParticipantManagement:
     def test_duplicate_participant(self):
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
-            assert db.add_participant(1, 12345, "alice") is True
-            assert db.add_participant(1, 12345, "alice_dup") is False
+        db = _setup_db()
 
-            participants = db.get_participants(1)
-            assert len(participants) == 1
+        db.increment_cycle_number()
+        assert db.add_participant(1, 12345, "alice") is True
+        assert db.add_participant(1, 12345, "alice_dup") is False
+
+        participants = db.get_participants(1)
+        assert len(participants) == 1
+
+        _cleanup_db()
 
     def test_multiple_participants_different_cycles(self):
-        with _isolated_test_db() as db:
-            n1 = db.increment_cycle_number()
-            n2 = db.increment_cycle_number()
-            assert n1 == 1
-            assert n2 == 2
+        db = _setup_db()
 
-            db.add_participant(1, 11111, "user_a")
-            db.add_participant(2, 11111, "user_a")
-            db.add_participant(1, 22222, "user_b")
+        n1 = db.increment_cycle_number()
+        n2 = db.increment_cycle_number()
+        assert n1 == 1
+        assert n2 == 2
 
-            p1 = db.get_participants(1)
-            p2 = db.get_participants(2)
+        db.add_participant(1, 11111, "user_a")
+        db.add_participant(2, 11111, "user_a")
+        db.add_participant(1, 22222, "user_b")
 
-            assert len(p1) == 2
-            assert len(p2) == 1
+        p1 = db.get_participants(1)
+        p2 = db.get_participants(2)
+
+        assert len(p1) == 2
+        assert len(p2) == 1
+
+        _cleanup_db()
 
     def test_is_participant_returns_correctly(self):
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
-            db.add_participant(1, 99999, "tester")
+        db = _setup_db()
 
-            assert db.is_participant(1, 99999) is True
-            assert db.is_participant(1, 88888) is False
+        db.increment_cycle_number()
+        db.add_participant(1, 99999, "tester")
+
+        assert db.is_participant(1, 99999) is True
+        assert db.is_participant(1, 88888) is False
+
+        _cleanup_db()
 
 
 class TestPairHistory:
     def test_add_and_retrieve_pair(self):
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
-            db.add_pair(1, 100, 200)
+        db = _setup_db()
 
-            existing_pairs = db.get_existing_pairs_last_year()
-            assert (100, 200) in existing_pairs
+        db.increment_cycle_number()
+        db.add_pair(1, 100, 200)
+
+        existing_pairs = db.get_existing_pairs_last_year()
+        # Convert Row objects to tuples for assertion
+        pair_tuples = [(row[0], row[1]) for row in existing_pairs]
+        assert (100, 200) in pair_tuples
+
+        _cleanup_db()
 
     def test_pair_ordering_independent(self):
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
-            db.add_pair(1, 100, 200)
+        db = _setup_db()
 
-            existing = db.get_existing_pairs_last_year()
-            found = any(a == 100 and b == 200 for a, b in existing)
-            assert found is True
+        db.increment_cycle_number()
+        db.add_pair(1, 100, 200)
+
+        existing = db.get_existing_pairs_last_year()
+        pair_tuples = [(row[0], row[1]) for row in existing]
+        found = any(a == 100 and b == 200 for a, b in pair_tuples)
+        assert found is True
+
+        _cleanup_db()
 
     def test_old_pairs_filtered_out(self):
-        import aiosqlite
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
+        import sqlite3
+        db = _setup_db()
 
-            conn = aiosqlite.connect(TEST_DB)
-            conn.execute(
-                "INSERT INTO pair_history "
-                "(cycle_id, user_a_id, user_b_id, created_at) "
-                "VALUES (1, 555, 666, datetime('now', '-2 years'))"
-            )
-            conn.commit()
-            conn.close()
+        db.increment_cycle_number()
 
-            existing_pairs = db.get_existing_pairs_last_year()
-            assert (555, 666) not in existing_pairs
+        conn = sqlite3.connect(TEST_DB)
+        conn.execute(
+            "INSERT INTO pair_history "
+            "(cycle_id, user_a_id, user_b_id, created_at) "
+            "VALUES (1, 555, 666, datetime('now', '-2 years'))"
+        )
+        conn.commit()
+        conn.close()
+
+        existing_pairs = db.get_existing_pairs_last_year()
+        pair_tuples = [(row[0], row[1]) for row in existing_pairs]
+        assert (555, 666) not in pair_tuples
+
+        _cleanup_db()
 
     def test_cleanup_removes_old_pairs(self):
-        import aiosqlite
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
+        import sqlite3
+        db = _setup_db()
 
-            conn = aiosqlite.connect(TEST_DB)
-            conn.execute(
-                "INSERT INTO pair_history "
-                "(cycle_id, user_a_id, user_b_id, created_at) "
-                "VALUES (1, 777, 888, datetime('now', '-2 years')), "
-                "(1, 999, 1000, datetime('now', '-2 years'))"
-            )
-            conn.commit()
-            conn.close()
+        db.increment_cycle_number()
 
-            db.cleanup_old_pairs()
+        conn = sqlite3.connect(TEST_DB)
+        conn.execute(
+            "INSERT INTO pair_history "
+            "(cycle_id, user_a_id, user_b_id, created_at) "
+            "VALUES (1, 777, 888, datetime('now', '-2 years')), "
+            "(1, 999, 1000, datetime('now', '-2 years'))"
+        )
+        conn.commit()
+        conn.close()
 
-            existing_pairs = db.get_existing_pairs_last_year()
-            assert (777, 888) not in existing_pairs
-            assert (999, 1000) not in existing_pairs
+        db.cleanup_old_pairs()
+
+        existing_pairs = db.get_existing_pairs_last_year()
+        pair_tuples = [(row[0], row[1]) for row in existing_pairs]
+        assert (777, 888) not in pair_tuples
+        assert (999, 1000) not in pair_tuples
+
+        _cleanup_db()
 
 
 class TestScheduleOperations:
     def test_set_and_get_schedule(self):
-        with _isolated_test_db() as db:
-            db.set_schedule("10:00 monday", "18:00 thursday", 4)
+        db = _setup_db()
 
-            schedule = db.get_schedule()
-            assert schedule is not None
-            assert schedule["join_start"] == "10:00 monday"
-            assert schedule["pairs_time"] == "18:00 thursday"
-            assert schedule["registration_duration_days"] == 4
+        db.set_schedule("10:00 monday", "18:00 thursday", 4)
+
+        schedule = db.get_schedule()
+        assert schedule is not None
+        assert schedule["join_start"] == "10:00 monday"
+        assert schedule["pairs_time"] == "18:00 thursday"
+        assert schedule["registration_duration_days"] == 4
+
+        _cleanup_db()
 
     def test_update_schedule(self):
-        with _isolated_test_db() as db:
-            db.set_schedule("09:00 monday", "17:00 wednesday", 3)
-            db.update_schedule("10:00 tuesday", "16:00 friday", 5)
+        db = _setup_db()
 
-            schedule = db.get_schedule()
-            assert schedule["join_start"] == "10:00 tuesday"
-            assert schedule["pairs_time"] == "16:00 friday"
-            assert schedule["registration_duration_days"] == 5
+        db.set_schedule("09:00 monday", "17:00 wednesday", 3)
+        db.update_schedule("10:00 tuesday", "16:00 friday", 5)
+
+        schedule = db.get_schedule()
+        assert schedule["join_start"] == "10:00 tuesday"
+        assert schedule["pairs_time"] == "16:00 friday"
+        assert schedule["registration_duration_days"] == 5
+
+        _cleanup_db()
 
     def test_empty_schedule_returns_none(self):
-        with _isolated_test_db() as db:
-            schedule = db.get_schedule()
-            assert schedule is None
+        db = _setup_db()
+
+        schedule = db.get_schedule()
+        assert schedule is None
+
+        _cleanup_db()
 
 
 class TestCycleStatus:
     def test_increment_cycle_number(self):
-        with _isolated_test_db() as db:
-            n1 = db.increment_cycle_number()
-            n2 = db.increment_cycle_number()
-            n3 = db.increment_cycle_number()
+        db = _setup_db()
 
-            assert n1 == 1
-            assert n2 == 2
-            assert n3 == 3
+        n1 = db.increment_cycle_number()
+        n2 = db.increment_cycle_number()
+        n3 = db.increment_cycle_number()
+
+        assert n1 == 1
+        assert n2 == 2
+        assert n3 == 3
+
+        _cleanup_db()
 
     def test_set_cycle_status(self):
-        with _isolated_test_db() as db:
-            db.increment_cycle_number()
-            db.set_cycle_status(1, "completed")
+        db = _setup_db()
 
-            active_cycle = db.get_active_cycle()
-            # After setting to 'completed', it shouldn't be returned by get_active_cycle
-            assert active_cycle is None
+        db.increment_cycle_number()
+        db.set_cycle_status(1, "completed")
+
+        active_cycle = db.get_active_cycle()
+        assert active_cycle is None
+
+        _cleanup_db()
 
 
 class TestUserHistory:
     def test_get_participation_history(self):
-        with _isolated_test_db() as db:
-            n1 = db.increment_cycle_number()
-            db.add_participant(n1, 12345, "alice")
+        db = _setup_db()
 
-            n2 = db.increment_cycle_number()
-            db.add_participant(n2, 12345, "alice")
-            db.add_participant(n2, 67890, "bob")
+        n1 = db.increment_cycle_number()
+        db.add_participant(n1, 12345, "alice")
 
-            history = db.get_user_participation_history(12345)
+        n2 = db.increment_cycle_number()
+        db.add_participant(n2, 12345, "alice")
+        db.add_participant(n2, 67890, "bob")
 
-            assert len(history) == 2
-            assert history[0]["cycle_number"] == n2
-            assert history[1]["cycle_number"] == n1
+        history = db.get_user_participation_history(12345)
+
+        assert len(history) == 2
+        assert history[0]["cycle_number"] == n2
+        assert history[1]["cycle_number"] == n1
+
+        _cleanup_db()
 
     def test_user_no_participation(self):
-        with _isolated_test_db() as db:
-            history = db.get_user_participation_history(99999)
-            assert len(history) == 0
+        db = _setup_db()
+
+        history = db.get_user_participation_history(99999)
+        assert len(history) == 0
+
+        _cleanup_db()
