@@ -43,7 +43,7 @@ async def cb_subscription(callback: CallbackQuery):
     action, cycle_num_str = callback.data.split("_", 1)
 
     db = Database()
-    active_cycle = await db.get_active_cycle()
+    active_cycle = db.get_active_cycle()
     if not active_cycle:
         await callback.answer("Сейчас нет активного цикла.", show_alert=True)
         return
@@ -57,7 +57,7 @@ async def cb_subscription(callback: CallbackQuery):
         return
 
     # action == "join"
-    already_in = await db.is_participant(active_cycle["cycle_number"], from_user_id)
+    already_in = db.is_participant(active_cycle["cycle_number"], from_user_id)
     if already_in:
         await callback.answer("Вы уже записаны!", show_alert=True)
         kb = make_inline_button(True, active_cycle["cycle_number"])
@@ -67,7 +67,7 @@ async def cb_subscription(callback: CallbackQuery):
             pass
         return
 
-    success = await db.add_participant(
+    success = db.add_participant(
         active_cycle["cycle_number"],
         from_user_id,
         username,
@@ -123,7 +123,7 @@ async def cmd_config(message: types.Message):
     db = Database()
 
     if len(args) < 2:
-        schedule = await db.get_schedule()
+        schedule = db.get_schedule()
         if schedule:
             await message.answer(
                 f"📅 Расписание:\n"
@@ -138,7 +138,7 @@ async def cmd_config(message: types.Message):
     subcommand = args[1]
 
     if subcommand == "show":
-        schedule = await db.get_schedule()
+        schedule = db.get_schedule()
         if schedule:
             await message.answer(
                 f"📅 Расписание:\n"
@@ -160,11 +160,11 @@ async def cmd_config(message: types.Message):
         join_start, join_day, pairs_time, pairs_day = args[2], args[3], args[4], args[5]
         reg_days = int(args[6]) if len(args) > 6 else 4
 
-        existing = await db.get_schedule()
+        existing = db.get_schedule()
         if existing:
-            await db.update_schedule(join_start, pairs_time, reg_days)
+            db.update_schedule(join_start, pairs_time, reg_days)
         else:
-            await db.set_schedule(join_start, pairs_time, reg_days)
+            db.set_schedule(join_start, pairs_time, reg_days)
 
         await message.answer("✅ Расписание обновлено.")
 
@@ -209,7 +209,7 @@ async def cmd_history(message: types.Message):
 @dp.message(Command("my-history"))
 async def cmd_my_history(message: types.Message):
     db = Database()
-    history = await db.get_user_participation_history(message.from_user.id)
+    history = db.get_user_participation_history(message.from_user.id)
 
     if history:
         parts = []

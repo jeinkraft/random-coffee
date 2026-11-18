@@ -9,16 +9,16 @@ class CycleScheduler:
     async def load_schedule(self):
         from storage import Database
         db = Database()
-        return await db.get_schedule()
+        return db.get_schedule()
 
     async def _get_or_create_cycle(self):
         from storage import Database
         db = Database()
-        active = await db.get_active_cycle()
+        active = db.get_active_cycle()
         if active:
             return active
         try:
-            new_num = await db.increment_cycle_number()
+            new_num = db.increment_cycle_number()
             return {"cycle_number": new_num}
         except Exception:
             return None
@@ -38,7 +38,7 @@ class CycleScheduler:
         except Exception as e:
             print(f"Error sending start message: {e}")
 
-        await db.set_cycle_status(cycle_number, "registration")
+        db.set_cycle_status(cycle_number, "registration")
 
     async def execute_pairing(self, cycle_number: int):
         from bot import CHAT_ID, bot
@@ -46,7 +46,7 @@ class CycleScheduler:
         import random
 
         db = Database()
-        participants = await db.get_participants(cycle_number)
+        participants = db.get_participants(cycle_number)
 
         if len(participants) < 2:
             if participants:
@@ -61,10 +61,10 @@ class CycleScheduler:
                     chat_id=CHAT_ID,
                     text="К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
                 )
-            await db.set_cycle_status(cycle_number, "completed")
+            db.set_cycle_status(cycle_number, "completed")
             return
 
-        existing_pairs = await db.get_existing_pairs_last_year()
+        existing_pairs = db.get_existing_pairs_last_year()
 
         user_list = [(p["telegram_user_id"], p["username"]) for p in participants]
         shuffled = list(user_list)
@@ -98,7 +98,7 @@ class CycleScheduler:
             name_a = f"@{a[1]}" if a[1] else f"User {a[0]}"
             name_b = f"@{b[1]}" if b[1] else f"User {b[0]}"
             lines.append(f"Пара {idx+1}: {name_a} и {name_b}")
-            await db.add_pair(cycle_number, a[0], b[0])
+            db.add_pair(cycle_number, a[0], b[0])
 
         if solo:
             name_solo = f"@{solo[1]}" if solo[1] else f"User {solo[0]}"
@@ -112,9 +112,9 @@ class CycleScheduler:
         except Exception as e:
             print(f"Error publishing pairs: {e}")
 
-        await db.set_cycle_status(cycle_number, "published")
-        await db.cleanup_old_pairs()
-        await db.cleanup_inactive_users()
+        db.set_cycle_status(cycle_number, "published")
+        db.cleanup_old_pairs()
+        db.cleanup_inactive_users()
 
     def _next_occurrence(self, time_str: str, day_name: str, from_dt: datetime) -> datetime:
         day_map = {
