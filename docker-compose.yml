@@ -1,0 +1,9 @@
+services:
+  random-coffee-bot:
+    build: .
+    image: jeinkraft/random-coffee-bot:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./bot_data:/app/bot_data
