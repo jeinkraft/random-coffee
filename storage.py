@@ -1,4 +1,4 @@
-import aiosqlite
+import sqlite3
 import os
 
 
@@ -8,15 +8,22 @@ DB_PATH = os.environ.get("DB_PATH", "bot_data/bot.db")
 class Database:
     def __init__(self):
         self._db_path = DB_PATH
+        self._lock = None  # thread safety
 
-    async def initialize(self):
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def initialize(self):
+        """Create tables if they don't exist."""
         db_dir = os.path.dirname(self._db_path)
         if db_dir and not os.path.exists(db_dir):
             os.makedirs(db_dir, exist_ok=True)
 
-        conn = await aiosqlite.connect(self._db_path)
+        conn = self._get_connection()
         try:
-            await conn.executescript("""
+            conn.executescript("""
                 CREATE TABLE IF NOT EXISTS schedules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     join_start TEXT NOT NULL,
@@ -55,21 +62,21 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_pair_lookup ON pair_history(user_a_id, user_b_id, created_at);
             """)
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
     # ---- SCHEDULES ----
 
-    async def get_schedule(self) -> dict | None:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_schedule(self) -> dict | None:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 "SELECT join_start, pairs_time, registration_duration_days FROM schedules LIMIT 1"
-            ) as cursor:
-                row = await cursor.fetchone()
+            )
+            row = cursor.fetchone()
         finally:
-            await conn.close()
+            conn.close()
 
         if row is None:
             return None
@@ -79,206 +86,198 @@ class Database:
             "registration_duration_days": row[2],
         }
 
-    async def set_schedule(
+    def set_schedule(
         self,
         join_start: str,
         pairs_time: str,
         registration_duration_days: int = 4,
     ):
-        conn = await aiosqlite.connect(self._db_path)
+        conn = self._get_connection()
         try:
-            await conn.execute(
+            conn.execute(
                 """INSERT INTO schedules (join_start, pairs_time, registration_duration_days)
                    VALUES (?, ?, ?)""",
                 (join_start, pairs_time, registration_duration_days),
             )
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def update_schedule(
+    def update_schedule(
         self,
         join_start: str,
         pairs_time: str,
         registration_duration_days: int,
     ):
-        conn = await aiosqlite.connect(self._db_path)
+        conn = self._get_connection()
         try:
-            await conn.execute(
+            conn.execute(
                 """UPDATE schedules SET join_start=?, pairs_time=?,
                    registration_duration_days=? WHERE id=1""",
                 (join_start, pairs_time, registration_duration_days),
             )
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
     # ---- CYCLES ----
 
-    async def create_cycle(
+    def create_cycle(
         self,
         cycle_number: int,
         join_deadline: str,
         pairs_deadline: str,
     ):
-        conn = await aiosqlite.connect(self._db_path)
+        conn = self._get_connection()
         try:
-            await conn.execute(
+            conn.execute(
                 """INSERT INTO cycles (cycle_number, status, join_deadline, pairs_deadline)
                    VALUES (?, 'registration', ?, ?)""",
                 (cycle_number, join_deadline, pairs_deadline),
             )
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def get_active_cycle(self) -> dict | None:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_active_cycle(self) -> dict | None:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 "SELECT * FROM cycles WHERE status != 'completed' ORDER BY cycle_number DESC LIMIT 1"
-            ) as cursor:
-                row = await cursor.fetchone()
+            )
+            row = cursor.fetchone()
         finally:
-            await conn.close()
+            conn.close()
         if row is None:
             return None
-        keys = ["id", "cycle_number", "started_at", "status", "join_deadline", "pairs_deadline"]
-        return dict(zip(keys, row))
+        return dict(row)
 
-    async def set_cycle_status(self, cycle_number: int, status: str):
-        conn = await aiosqlite.connect(self._db_path)
+    def set_cycle_status(self, cycle_number: int, status: str):
+        conn = self._get_connection()
         try:
-            await conn.execute(
+            conn.execute(
                 "UPDATE cycles SET status=? WHERE cycle_number=?",
                 (status, cycle_number),
             )
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def increment_cycle_number(self) -> int:
-        conn = await aiosqlite.connect(self._db_path)
+    def increment_cycle_number(self) -> int:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
-                "SELECT MAX(cycle_number) FROM cycles"
-            ) as cursor:
-                row = await cursor.fetchone()
-                max_num = row[0] or 0
-                new_num = max_num + 1
-            await conn.execute(
+            cursor = conn.execute("SELECT MAX(cycle_number) FROM cycles")
+            row = cursor.fetchone()
+            max_num = row[0] or 0
+            new_num = max_num + 1
+            conn.execute(
                 "INSERT INTO cycles (cycle_number, status) VALUES (?, 'pending')",
                 (new_num,),
             )
-            await conn.commit()
+            conn.commit()
             return new_num
         finally:
-            await conn.close()
+            conn.close()
 
     # ---- PARTICIPANTS ----
 
-    async def add_participant(self, cycle_number: int, telegram_user_id: int, username: str | None = None):
-        conn = await aiosqlite.connect(self._db_path)
+    def add_participant(self, cycle_number: int, telegram_user_id: int, username: str | None = None):
+        conn = self._get_connection()
         try:
-            async with conn.execute("SELECT id FROM cycles WHERE cycle_number=?", (cycle_number,)) as cursor:
-                row = await cursor.fetchone()
-                if row is None:
-                    return False
-                cycle_id = row[0]
+            cursor = conn.execute("SELECT id FROM cycles WHERE cycle_number=?", (cycle_number,))
+            row = cursor.fetchone()
+            if row is None:
+                return False
 
             try:
-                await conn.execute(
+                conn.execute(
                     """INSERT INTO cycle_participants (cycle_id, telegram_user_id, username)
-                       VALUES (?, ?, ?)""",
-                    (cycle_id, telegram_user_id, username),
+                       VALUES ((SELECT id FROM cycles WHERE cycle_number=?), ?, ?)""",
+                    (cycle_number, telegram_user_id, username),
                 )
-                await conn.commit()
+                conn.commit()
                 return True
-            except aiosqlite.IntegrityError:
+            except sqlite3.IntegrityError:
                 return False
         finally:
-            await conn.close()
+            conn.close()
 
-    async def remove_participant(self, cycle_number: int, telegram_user_id: int) -> bool:
-        conn = await aiosqlite.connect(self._db_path)
+    def remove_participant(self, cycle_number: int, telegram_user_id: int) -> bool:
+        conn = self._get_connection()
         try:
-            async with conn.execute("SELECT id FROM cycles WHERE cycle_number=?", (cycle_number,)) as cursor:
-                row = await cursor.fetchone()
-                if row is None:
-                    return False
-                cycle_id = row[0]
-
-            cursor = await conn.execute(
-                """DELETE FROM cycle_participants WHERE cycle_id=? AND telegram_user_id=?""",
-                (cycle_id, telegram_user_id),
+            cursor = conn.execute(
+                """DELETE FROM cycle_participants
+                   WHERE cycle_id IN (SELECT id FROM cycles WHERE cycle_number=?)
+                   AND telegram_user_id=?""",
+                (cycle_number, telegram_user_id),
             )
-            await conn.commit()
+            conn.commit()
             return cursor.rowcount > 0
         finally:
-            await conn.close()
+            conn.close()
 
-    async def get_participants(self, cycle_number: int) -> list[dict]:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_participants(self, cycle_number: int) -> list[dict]:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 """SELECT cp.telegram_user_id, cp.username, cp.joined_at
                    FROM cycle_participants cp
                    JOIN cycles c ON cp.cycle_id = c.id
                    WHERE c.cycle_number=?
                    ORDER BY cp.joined_at ASC""",
                 (cycle_number,),
-            ) as cursor:
-                rows = await cursor.fetchall()
+            )
+            rows = cursor.fetchall()
         finally:
-            await conn.close()
+            conn.close()
         return [
             {"telegram_user_id": row[0], "username": row[1] or "", "joined_at": row[2]}
             for row in rows
         ]
 
-    async def is_participant(self, cycle_number: int, telegram_user_id: int) -> bool:
-        participants = await self.get_participants(cycle_number)
+    def is_participant(self, cycle_number: int, telegram_user_id: int) -> bool:
+        participants = self.get_participants(cycle_number)
         return any(p["telegram_user_id"] == telegram_user_id for p in participants)
 
     # ---- PAIR HISTORY ----
 
-    async def add_pair(self, cycle_number: int, user_a_id: int, user_b_id: int):
-        conn = await aiosqlite.connect(self._db_path)
+    def add_pair(self, cycle_number: int, user_a_id: int, user_b_id: int):
+        conn = self._get_connection()
         try:
-            await conn.execute(
+            conn.execute(
                 """INSERT INTO pair_history (cycle_id, user_a_id, user_b_id)
                    VALUES ((SELECT id FROM cycles WHERE cycle_number=?), ?, ?)""",
                 (cycle_number, min(user_a_id, user_b_id), max(user_a_id, user_b_id)),
             )
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def get_existing_pairs_last_year(self) -> list[tuple[int, int]]:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_existing_pairs_last_year(self) -> list[tuple[int, int]]:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 """SELECT MIN(user_a_id, user_b_id), MAX(user_a_id, user_b_id)
                    FROM pair_history
                    WHERE created_at >= datetime('now', '-1 year')
                    GROUP BY MIN(user_a_id, user_b_id), MAX(user_a_id, user_b_id)"""
-            ) as cursor:
-                return await cursor.fetchall()
+            )
+            return cursor.fetchall()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def cleanup_old_pairs(self):
-        conn = await aiosqlite.connect(self._db_path)
+    def cleanup_old_pairs(self):
+        conn = self._get_connection()
         try:
-            await conn.execute("DELETE FROM pair_history WHERE created_at < datetime('now', '-1 year')")
-            await conn.commit()
+            conn.execute("DELETE FROM pair_history WHERE created_at < datetime('now', '-1 year')")
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
-    async def cleanup_inactive_users(self):
-        conn = await aiosqlite.connect(self._db_path)
+    def cleanup_inactive_users(self):
+        conn = self._get_connection()
         try:
-            await conn.execute("""
+            conn.execute("""
                 DELETE FROM cycle_participants
                 WHERE telegram_user_id NOT IN (
                     SELECT DISTINCT telegram_user_id FROM cycle_participants
@@ -291,35 +290,35 @@ class Database:
                     SELECT DISTINCT user_b_id FROM pair_history WHERE created_at >= datetime('now', '-1 year')
                 )
             """)
-            await conn.commit()
+            conn.commit()
         finally:
-            await conn.close()
+            conn.close()
 
     # ---- USER HISTORY ----
 
-    async def get_user_participation_history(self, telegram_user_id: int) -> list[dict]:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_user_participation_history(self, telegram_user_id: int) -> list[dict]:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 """SELECT c.cycle_number, c.started_at, c.status
                    FROM cycle_participants cp
                    JOIN cycles c ON cp.cycle_id = c.id
                    WHERE cp.telegram_user_id=?
                    ORDER BY c.cycle_number DESC""",
                 (telegram_user_id,),
-            ) as cursor:
-                rows = await cursor.fetchall()
+            )
+            rows = cursor.fetchall()
         finally:
-            await conn.close()
+            conn.close()
         return [
             {"cycle_number": row[0], "started_at": row[1], "status": row[2]}
             for row in rows
         ]
 
-    async def get_user_pair_history(self, telegram_user_id: int) -> list[dict]:
-        conn = await aiosqlite.connect(self._db_path)
+    def get_user_pair_history(self, telegram_user_id: int) -> list[dict]:
+        conn = self._get_connection()
         try:
-            async with conn.execute(
+            cursor = conn.execute(
                 """SELECT ph.cycle_id, c.started_at, u_partner.username AS partner_username
                    FROM pair_history ph
                    JOIN cycles c ON ph.cycle_id = c.id
@@ -330,10 +329,10 @@ class Database:
                    WHERE ph.user_a_id = ? OR ph.user_b_id = ?
                    ORDER BY c.started_at DESC""",
                 (telegram_user_id, telegram_user_id, telegram_user_id, telegram_user_id),
-            ) as cursor:
-                rows = await cursor.fetchall()
+            )
+            rows = cursor.fetchall()
         finally:
-            await conn.close()
+            conn.close()
         return [
             {"cycle_id": row[0], "started_at": row[1], "partner_username": row[2]}
             for row in rows
