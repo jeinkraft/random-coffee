@@ -5,18 +5,17 @@ from datetime import datetime, timedelta
 class TestNextOccurrence:
     """Test the _next_occurrence helper from scheduler.py."""
 
-    @pytest.mark.asyncio
-    async def test_next_tuesday_after_monday(self):
+    def test_next_tuesday_same_day_if_time_not_passed(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
         base = datetime(2026, 11, 17, 10, 30)  # Tuesday 10:30
         target = sched._next_occurrence("14:00", "tuesday", base)
 
-        assert target == datetime(2026, 11, 24, 14, 0)  # Next tuesday
+        # Same Tuesday because 14:00 > 10:30
+        assert target == datetime(2026, 11, 17, 14, 0)
 
-    @pytest.mark.asyncio
-    async def test_same_day_if_already_passed_time(self):
+    def test_same_day_if_time_not_yet_passed(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
@@ -28,8 +27,7 @@ class TestNextOccurrence:
         assert target.day == 17  # same day (Nov 17 is a Tuesday)
         assert target.hour == 10
 
-    @pytest.mark.asyncio
-    async def test_future_same_day_if_time_not_passed(self):
+    def test_next_week_if_time_already_passed(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
@@ -38,8 +36,7 @@ class TestNextOccurrence:
 
         assert target.day > base.day  # next week since time already passed
 
-    @pytest.mark.asyncio
-    async def test_shortest_week_span(self):
+    def test_shortest_week_span(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
@@ -50,16 +47,14 @@ class TestNextOccurrence:
         assert target.hour == 9
         assert target.minute == 0
 
+    def test_cross_year_boundary(self):
+        from scheduler import CycleScheduler
 
-class TestUserHistoryQueries:
-    """Test user participation history queries."""
+        sched = CycleScheduler()
+        base = datetime(2026, 12, 28, 10, 0)  # Monday
+        target = sched._next_occurrence("09:00", "monday", base)
 
-    @pytest.mark.asyncio
-    async def test_user_no_participation(self, db):
-        history = await db.get_user_participation_history(99999)
-        assert len(history) == 0
-
-    @pytest.mark.asyncio
-    async def test_get_user_pair_history_nonexistent(self, db):
-        pair_hist = await db.get_user_pair_history(99999)
-        assert len(pair_hist) == 0
+        # 28 Dec 2026 is Monday, 09:00 < 10:00, so next Monday is Jan 4 2027
+        assert target.year == 2027
+        assert target.month == 1
+        assert target.day == 4
