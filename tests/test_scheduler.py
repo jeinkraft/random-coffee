@@ -2,59 +2,76 @@ import pytest
 from datetime import datetime, timedelta
 
 
-class TestNextOccurrence:
-    """Test the _next_occurrence helper from scheduler.py."""
+class TestAdvanceSchedule:
+    """Test the _advance_schedule helper from scheduler.py."""
 
-    def test_next_tuesday_same_day_if_time_not_passed(self):
+    def test_dates_in_future_no_change(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
-        base = datetime(2026, 11, 17, 10, 30)  # Tuesday 10:30
-        target = sched._next_occurrence("14:00", "tuesday", base)
+        now = datetime(2026, 11, 17, 10, 0)
+        join_dt = datetime(2026, 11, 20, 10, 0)  # future
+        pairs_dt = datetime(2026, 11, 23, 18, 0)
 
-        # Same Tuesday because 14:00 > 10:30
-        assert target == datetime(2026, 11, 17, 14, 0)
+        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
 
-    def test_same_day_if_time_not_yet_passed(self):
+        assert j == join_dt
+        assert p == pairs_dt
+
+    def test_start_in_past_advances(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
-        base = datetime(2026, 11, 17, 9, 0)   # Tuesday 09:00
-        target = sched._next_occurrence("10:00", "tuesday", base)
+        now = datetime(2026, 11, 20, 10, 0)
+        join_dt = datetime(2026, 11, 17, 10, 0)  # past
+        pairs_dt = datetime(2026, 11, 20, 18, 0)
 
-        assert target.year == 2026
-        assert target.month == 11
-        assert target.day == 17  # same day (Nov 17 is a Tuesday)
-        assert target.hour == 10
+        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
 
-    def test_next_week_if_time_already_passed(self):
+        assert j > now
+        assert p > j
+        assert (p - j) == (pairs_dt - join_dt)
+
+    def test_multiple_advances_needed(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
-        base = datetime(2026, 11, 17, 15, 0)  # Tuesday 15:00
-        target = sched._next_occurrence("14:00", "tuesday", base)
+        now = datetime(2026, 12, 10, 10, 0)
+        join_dt = datetime(2026, 11, 1, 10, 0)  # way in the past
+        pairs_dt = datetime(2026, 11, 4, 18, 0)
 
-        assert target.day > base.day  # next week since time already passed
+        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
 
-    def test_shortest_week_span(self):
-        from scheduler import CycleScheduler
-
-        sched = CycleScheduler()
-        base = datetime(2026, 11, 18, 8, 0)  # Wednesday 08:00
-        target = sched._next_occurrence("09:00", "wednesday", base)
-
-        assert target.day == 18  # same day
-        assert target.hour == 9
-        assert target.minute == 0
+        assert j > now
+        assert p > j
+        # Should have advanced by 7 days each time
+        diff = (j - join_dt).days
+        assert diff % 7 == 0
 
     def test_cross_year_boundary(self):
         from scheduler import CycleScheduler
 
         sched = CycleScheduler()
-        base = datetime(2026, 12, 28, 10, 0)  # Monday
-        target = sched._next_occurrence("09:00", "monday", base)
+        now = datetime(2026, 12, 28, 10, 0)
+        join_dt = datetime(2026, 12, 25, 10, 0)  # past
+        pairs_dt = datetime(2026, 12, 28, 18, 0)
+        repeat = 7
 
-        # 28 Dec 2026 is Monday, 09:00 < 10:00, so next Monday is Jan 4 2027
-        assert target.year == 2027
-        assert target.month == 1
-        assert target.day == 4
+        j, p = sched._advance_schedule(join_dt, pairs_dt, repeat, now=now)
+
+        assert j > now
+        assert j.year == 2027
+
+    def test_zero_repeat_does_not_loop(self):
+        from scheduler import CycleScheduler
+
+        sched = CycleScheduler()
+        now = datetime(2026, 11, 20, 10, 0)
+        join_dt = datetime(2026, 11, 17, 10, 0)  # past
+        pairs_dt = datetime(2026, 11, 20, 18, 0)
+
+        j, p = sched._advance_schedule(join_dt, pairs_dt, 0, now=now)
+
+        # Zero repeat: dates stay as-is (no infinite loop)
+        assert j == join_dt
+        assert p == pairs_dt

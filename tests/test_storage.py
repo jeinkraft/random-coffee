@@ -163,26 +163,26 @@ class TestScheduleOperations:
     def test_set_and_get_schedule(self):
         db = _setup_db()
 
-        db.set_schedule("10:00 monday", "18:00 thursday", 4)
+        db.set_schedule("2024-11-25 10:00", "2024-11-28 18:00", 7)
 
         schedule = db.get_schedule()
         assert schedule is not None
-        assert schedule["join_start"] == "10:00 monday"
-        assert schedule["pairs_time"] == "18:00 thursday"
-        assert schedule["registration_duration_days"] == 4
+        assert schedule["join_start"] == "2024-11-25 10:00"
+        assert schedule["pairs_time"] == "2024-11-28 18:00"
+        assert schedule["repeat_interval_days"] == 7
 
         _cleanup_db()
 
     def test_update_schedule(self):
         db = _setup_db()
 
-        db.set_schedule("09:00 monday", "17:00 wednesday", 3)
-        db.update_schedule("10:00 tuesday", "16:00 friday", 5)
+        db.set_schedule("2024-11-25 09:00", "2024-11-29 17:00", 3)
+        db.update_schedule("2024-12-01 10:00", "2024-12-04 16:00", 5)
 
         schedule = db.get_schedule()
-        assert schedule["join_start"] == "10:00 tuesday"
-        assert schedule["pairs_time"] == "16:00 friday"
-        assert schedule["registration_duration_days"] == 5
+        assert schedule["join_start"] == "2024-12-01 10:00"
+        assert schedule["pairs_time"] == "2024-12-04 16:00"
+        assert schedule["repeat_interval_days"] == 5
 
         _cleanup_db()
 

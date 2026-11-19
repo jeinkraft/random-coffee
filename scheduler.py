@@ -1,5 +1,13 @@
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 from datetime import datetime, timedelta
+
+
+_active_scheduler = None
+
+
+def get_scheduler():
+    return _active_scheduler
 
 
 class CycleScheduler:
@@ -24,7 +32,7 @@ class CycleScheduler:
             return None
 
     async def send_start_message(self, cycle_number: int):
-        from bot import CHAT_ID, bot
+        from bot import CHAT_ID, get_bot_instance
         from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
         from storage import Database
 
@@ -34,14 +42,14 @@ class CycleScheduler:
         ])
         text = f"🎲 *Random Coffee #{cycle_number}* — новый цикл!\n\nХочешь участвовать? Жми кнопку 👇\n<i>Нажимая кнопку, вы соглашаетесь на публикацию вашего @username в чате</i>"
         try:
-            msg = await bot.send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb)
+            msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb)
         except Exception as e:
-            print(f"Error sending start message: {e}")
+            print(f"[SCHEDULER] Error sending start message: {e}")
 
         db.set_cycle_status(cycle_number, "registration")
 
     async def execute_pairing(self, cycle_number: int):
-        from bot import CHAT_ID, bot
+        from bot import CHAT_ID, get_bot_instance
         from storage import Database
         import random
 
@@ -52,12 +60,12 @@ class CycleScheduler:
             if participants:
                 username = participants[0]["username"] or ""
                 user_tag = username if username.startswith("@") else f"@{username}"
-                await bot.send_message(
+                await get_bot_instance().send_message(
                     chat_id=CHAT_ID,
-                    text=f"{user_tag} остался без пары. Напишите ему, если хотите поучаствовать в активности, но не успели сообщить об этом боту."
+                    text=f"{user_tag} нет пары. Напишите этому участнику, если хотите поучаствовать."
                 )
             else:
-                await bot.send_message(
+                await get_bot_instance().send_message(
                     chat_id=CHAT_ID,
                     text="К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
                 )
@@ -84,7 +92,6 @@ class CycleScheduler:
         if i < len(shuffled):
             solo = shuffled[i]
 
-        # If no valid pairs found due to restrictions
         if not pairs and solo is None:
             random.shuffle(user_list)
             for j in range(0, len(user_list) - 1, 2):
@@ -103,86 +110,116 @@ class CycleScheduler:
         if solo:
             name_solo = f"@{solo[1]}" if solo[1] else f"User {solo[0]}"
             lines.append("")
-            lines.append(f"{name_solo} остался без пары. Напишите ему, если хотите поучаствовать в активности, но не успели сообщить об этом боту.")
+            lines.append(f"{name_solo} нет пары. Напишите этому участнику, если хотите поучаствовать.")
 
         message_text = "\n".join(lines)
 
         try:
-            await bot.send_message(chat_id=CHAT_ID, text=message_text, parse_mode="Markdown")
+            await get_bot_instance().send_message(chat_id=CHAT_ID, text=message_text, parse_mode="Markdown")
         except Exception as e:
-            print(f"Error publishing pairs: {e}")
+            print(f"[SCHEDULER] Error publishing pairs: {e}")
 
         db.set_cycle_status(cycle_number, "published")
         db.cleanup_old_pairs()
         db.cleanup_inactive_users()
 
-    def _next_occurrence(self, time_str: str, day_name: str, from_dt: datetime) -> datetime:
-        day_map = {
-            "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
-            "friday": 4, "saturday": 5, "sunday": 6,
-            "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
-        }
-        target_day = day_map.get(day_name.lower(), 0)
-        hour, minute = map(int, time_str.split(":"))
+    def _advance_schedule(self, join_dt, pairs_dt, repeat_days, now=None):
+        if now is None:
+            now = datetime.now()
+        if repeat_days <= 0:
+            return join_dt, pairs_dt
+        while join_dt < now:
+            join_dt += timedelta(days=repeat_days)
+            pairs_dt += timedelta(days=repeat_days)
+        return join_dt, pairs_dt
 
-        date = from_dt
-        for _ in range(8):
-            if date.weekday() == target_day:
-                result = datetime(date.year, date.month, date.day, hour, minute)
-                if result >= from_dt:
-                    return result
-            date += timedelta(days=1)
-        return datetime(from_dt.year, 1, 7, hour, minute)
-
+    async def _find_or_create_cycle(self):
+        """Возвращает pending/registration цикл или создаёт следующий."""
+        from storage import Database
+        db = Database()
+        
+        # Сначала ищем активный (registration) — обычно это текущий цикл
+        existing = db.get_active_cycle()
+        if existing:
+            return existing['cycle_number']
+        
+        # Ищем любой pending — возможно был создан при /config schedule без отправки сообщения
+        conn = db._get_connection()
+        try:
+            cur = conn.execute(
+                "SELECT cycle_number FROM cycles WHERE status='pending' ORDER BY cycle_number DESC LIMIT 1"
+            )
+            row = cur.fetchone()
+            if row:
+                return row[0]
+            
+            # Нет активных — создаём новый
+            cur2 = conn.execute("SELECT MAX(cycle_number) FROM cycles")
+            max_num = cur2.fetchone()[0] or 0
+            conn.execute(
+                "INSERT INTO cycles (cycle_number, status) VALUES (?, 'pending')",
+                (max_num + 1,),
+            )
+            conn.commit()
+            print(f"[SCHEDULER] Created new cycle #{max_num + 1}")
+            return max_num + 1
+        finally:
+            conn.close()
+    
     async def start(self):
+        global _active_scheduler
+        _active_scheduler = self
+        await self.restart()
+
+    async def restart(self):
+        """Перезапуск планировщика с текущим расписанием из БД."""
+        old_sched = self.scheduler
+        if old_sched and old_sched.running:
+            old_sched.shutdown(wait=False)
+        
+        self.scheduler = AsyncIOScheduler()
+
         sched_cfg = await self.load_schedule()
         if not sched_cfg:
-            print("No schedule found in DB. Waiting for admin to configure...")
+            print("[SCHEDULER] No schedule found in DB.")
             return
 
-        cycle = await self._get_or_create_cycle()
-        if not cycle:
-            print("Could not create/load cycle.")
+        try:
+            join_dt = datetime.strptime(sched_cfg["join_start"], "%Y-%m-%d %H:%M")
+            pairs_dt = datetime.strptime(sched_cfg["pairs_time"], "%Y-%m-%d %H:%M")
+        except ValueError:
+            print("[SCHEDULER] Invalid date format in schedule.")
             return
 
-        now = datetime.now()
-        reg_days = sched_cfg["registration_duration_days"]
+        repeat_days = sched_cfg.get("repeat_interval_days", 7)
+        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
 
-        join_parts = sched_cfg["join_start"].split()
-        join_time_str, join_day = join_parts[0], join_parts[1]
+        from storage import Database
+        db = Database()
+        cycle_number = await self._find_or_create_cycle()
+        print(f"[SCHEDULER] Using cycle #{cycle_number} for new schedule")
 
-        pairs_parts = sched_cfg["pairs_time"].split()
-        pairs_time_str, pairs_day = pairs_parts[0], pairs_parts[1]
-
-        join_deadline = self._next_occurrence(join_time_str, join_day, now)
-        pairs_deadline = self._next_occurrence(pairs_time_str, pairs_day, join_deadline)
-
-        cycle_number = cycle["cycle_number"]
-
-        self.scheduler = AsyncIOScheduler()
+        # Remove any existing jobs before adding new ones (prevents duplicates)
+        self.scheduler.remove_all_jobs()
 
         self.scheduler.add_job(
             func=self.send_start_message,
-            trigger="cron",
+            trigger=DateTrigger(run_date=join_dt),
             id=f"start_{cycle_number}",
             args=[cycle_number],
-            hour=join_deadline.hour,
-            minute=join_deadline.minute,
         )
-
         self.scheduler.add_job(
             func=self.execute_pairing,
-            trigger="cron",
+            trigger=DateTrigger(run_date=pairs_dt),
             id=f"pairing_{cycle_number}",
             args=[cycle_number],
-            hour=pairs_deadline.hour,
-            minute=pairs_deadline.minute,
         )
-
         self.scheduler.start()
-        print(f"Scheduled for cycle #{cycle_number}:")
-        print(f"  Start: {join_deadline} ({join_deadline.hour}:{join_deadline.minute:02d})")
-        print(f"  Pairing: {pairs_deadline} ({pairs_deadline.hour}:{pairs_deadline.minute:02d})")
+        print(f"[SCHEDULER] Scheduled for cycle #{cycle_number}:")
+        print(f"  Start: {join_dt}")
+        print(f"  Pairing: {pairs_dt}")
+        print(f"  Repeat every: {repeat_days} days")
+        print(f"  Active jobs: {[j.id for j in self.scheduler.get_jobs()]}")
 
     def shutdown(self):
         if self.scheduler:

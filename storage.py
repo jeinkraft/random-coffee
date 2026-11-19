@@ -11,8 +11,10 @@ class Database:
         self._lock = None  # thread safety
 
     def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        conn = sqlite3.connect(self._db_path, check_same_thread=False, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=3000")
         return conn
 
     def initialize(self):
@@ -28,7 +30,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     join_start TEXT NOT NULL,
                     pairs_time TEXT NOT NULL,
-                    registration_duration_days INTEGER DEFAULT 4,
+                    repeat_interval_days INTEGER DEFAULT 7,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -73,7 +75,7 @@ class Database:
         conn = self._get_connection()
         try:
             cursor = conn.execute(
-                "SELECT join_start, pairs_time, registration_duration_days FROM schedules LIMIT 1"
+                "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
             )
             row = cursor.fetchone()
         finally:
@@ -84,21 +86,26 @@ class Database:
         return {
             "join_start": row[0],
             "pairs_time": row[1],
-            "registration_duration_days": row[2],
+            "repeat_interval_days": row[2] if row[2] is not None else 7,
         }
 
     def set_schedule(
         self,
         join_start: str,
         pairs_time: str,
-        registration_duration_days: int = 4,
+        repeat_interval_days: int = 7,
     ):
         conn = self._get_connection()
         try:
+            # Ensure exactly one row exists; upsert via INSERT OR REPLACE on id=1
             conn.execute(
-                """INSERT INTO schedules (join_start, pairs_time, registration_duration_days)
-                   VALUES (?, ?, ?)""",
-                (join_start, pairs_time, registration_duration_days),
+                """INSERT INTO schedules (id, join_start, pairs_time, repeat_interval_days)
+                   VALUES (1, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     join_start=excluded.join_start,
+                     pairs_time=excluded.pairs_time,
+                     repeat_interval_days=excluded.repeat_interval_days""",
+                (join_start, pairs_time, repeat_interval_days),
             )
             conn.commit()
         finally:
@@ -108,14 +115,14 @@ class Database:
         self,
         join_start: str,
         pairs_time: str,
-        registration_duration_days: int,
+        repeat_interval_days: int,
     ):
         conn = self._get_connection()
         try:
             conn.execute(
                 """UPDATE schedules SET join_start=?, pairs_time=?,
-                   registration_duration_days=? WHERE id=1""",
-                (join_start, pairs_time, registration_duration_days),
+                   repeat_interval_days=? WHERE id=1""",
+                (join_start, pairs_time, repeat_interval_days),
             )
             conn.commit()
         finally:
@@ -144,7 +151,20 @@ class Database:
         conn = self._get_connection()
         try:
             cursor = conn.execute(
-                "SELECT * FROM cycles WHERE status != 'completed' ORDER BY cycle_number DESC LIMIT 1"
+                "SELECT * FROM cycles WHERE status='registration' ORDER BY cycle_number DESC LIMIT 1"
+            )
+            row = cursor.fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return dict(row)
+
+    def _get_cycle_by_number(self, cycle_number: int) -> dict | None:
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT * FROM cycles WHERE cycle_number=?", (cycle_number,)
             )
             row = cursor.fetchone()
         finally:
@@ -163,6 +183,17 @@ class Database:
             conn.commit()
         finally:
             conn.close()
+
+    def force_new_cycle(self):
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE cycles SET status='completed' WHERE status IN ('pending', 'registration', 'published')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.increment_cycle_number()
 
     def increment_cycle_number(self) -> int:
         conn = self._get_connection()
@@ -183,25 +214,55 @@ class Database:
     # ---- PARTICIPANTS ----
 
     def add_participant(self, cycle_number: int, telegram_user_id: int, username: str | None = None):
+        import threading
         conn = self._get_connection()
         try:
             cursor = conn.execute("SELECT id FROM cycles WHERE cycle_number=?", (cycle_number,))
             row = cursor.fetchone()
             if row is None:
+                print(f"[DB] Cycle #{cycle_number} not found")
                 return False
 
+            cycle_id = row[0]
+            success = False
             try:
                 conn.execute(
                     """INSERT INTO cycle_participants (cycle_id, telegram_user_id, username)
-                       VALUES ((SELECT id FROM cycles WHERE cycle_number=?), ?, ?)""",
-                    (cycle_number, telegram_user_id, username),
+                       VALUES (?, ?, ?)""",
+                    (cycle_id, telegram_user_id, username),
                 )
                 conn.commit()
-                return True
+                success = True
             except sqlite3.IntegrityError:
-                return False
-        finally:
-            conn.close()
+                print(f"[DB] Duplicate participant {telegram_user_id} for cycle #{cycle_number}")
+                success = False
+            except sqlite3.OperationalError as e:
+                if "database is locked" in str(e).lower():
+                    print(f"[DB] Database locked for cycle #{cycle_number}, retrying...")
+                    conn.rollback()
+                    import time
+                    time.sleep(0.1)
+                    conn2 = self._get_connection()
+                    try:
+                        conn2.execute(
+                            """INSERT INTO cycle_participants (cycle_id, telegram_user_id, username)
+                               VALUES (?, ?, ?)""",
+                            (cycle_id, telegram_user_id, username),
+                        )
+                        conn2.commit()
+                        success = True
+                    except sqlite3.IntegrityError:
+                        success = False
+                    finally:
+                        conn2.close()
+                else:
+                    raise
+            finally:
+                conn.close()
+            return success
+        except Exception as e:
+            print(f"[DB] Unexpected error adding participant: {e}")
+            return False
 
     def remove_participant(self, cycle_number: int, telegram_user_id: int) -> bool:
         conn = self._get_connection()
