@@ -93,7 +93,6 @@ class TestPairHistory:
         db.add_pair(1, 100, 200)
 
         existing_pairs = db.get_existing_pairs_last_year()
-        # Convert Row objects to tuples for assertion
         pair_tuples = [(row[0], row[1]) for row in existing_pairs]
         assert (100, 200) in pair_tuples
 
@@ -159,38 +158,65 @@ class TestPairHistory:
         _cleanup_db()
 
 
-class TestScheduleOperations:
-    def test_set_and_get_schedule(self):
+class TestScheduleEntries:
+    def test_add_and_get_schedule_entries(self):
         db = _setup_db()
 
-        db.set_schedule("2024-11-25 10:00", "2024-11-28 18:00", 7)
+        db.add_schedule_entry(1, "2024-11-25 10:00", "2024-11-28 18:00", 7)
 
-        schedule = db.get_schedule()
-        assert schedule is not None
-        assert schedule["join_start"] == "2024-11-25 10:00"
-        assert schedule["pairs_time"] == "2024-11-28 18:00"
-        assert schedule["repeat_interval_days"] == 7
+        entries = db.get_all_entries()
+        assert len(entries) == 1
+        assert entries[0]["cycle_number"] == 1
+        assert entries[0]["join_start"] == "2024-11-25 10:00"
+        assert entries[0]["pairs_time"] == "2024-11-28 18:00"
+        assert entries[0]["repeat_interval_days"] == 7
+        assert entries[0]["status"] == "upcoming"
 
         _cleanup_db()
 
-    def test_update_schedule(self):
+    def test_update_schedule_entry(self):
         db = _setup_db()
 
-        db.set_schedule("2024-11-25 09:00", "2024-11-29 17:00", 3)
-        db.update_schedule("2024-12-01 10:00", "2024-12-04 16:00", 5)
+        db.add_schedule_entry(1, "2024-11-25 09:00", "2024-11-29 17:00", 3)
+        db.update_schedule_entry(1, join_start="2024-12-01 10:00", pairs_time="2024-12-04 16:00")
 
-        schedule = db.get_schedule()
-        assert schedule["join_start"] == "2024-12-01 10:00"
-        assert schedule["pairs_time"] == "2024-12-04 16:00"
-        assert schedule["repeat_interval_days"] == 5
+        entries = db.get_all_entries()
+        assert entries[0]["join_start"] == "2024-12-01 10:00"
+        assert entries[0]["pairs_time"] == "2024-12-04 16:00"
+        assert entries[0]["repeat_interval_days"] == 3  # unchanged
 
         _cleanup_db()
 
-    def test_empty_schedule_returns_none(self):
+    def test_remove_schedule_entry(self):
         db = _setup_db()
 
-        schedule = db.get_schedule()
-        assert schedule is None
+        db.add_schedule_entry(1, "2024-11-25 10:00", "2024-11-28 18:00", 7)
+        assert db.remove_schedule_entry(1) is True
+        assert len(db.get_all_entries()) == 0
+
+        _cleanup_db()
+
+    def test_next_cycle_number(self):
+        db = _setup_db()
+
+        assert db.next_cycle_number() == 1
+
+        db.add_schedule_entry(1, "2024-11-25 10:00", "2024-11-28 18:00", 7)
+        assert db.next_cycle_number() == 2
+
+        db.add_schedule_entry(2, "2024-12-01 10:00", "2024-12-04 18:00", 7)
+        assert db.next_cycle_number() == 3
+
+        _cleanup_db()
+
+    def test_empty_entries(self):
+        db = _setup_db()
+
+        entries = db.get_all_entries()
+        assert len(entries) == 0
+
+        upcoming = db.get_upcoming_entries()
+        assert len(upcoming) == 0
 
         _cleanup_db()
 

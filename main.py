@@ -106,12 +106,6 @@ async def main():
     sched = CycleScheduler()
     await sched.start()
 
-    schedule = db.get_schedule()
-    if schedule:
-        print(f"SCHEDULE: registration starts at {schedule['join_start']}, pairing at {schedule['pairs_time']}", flush=True)
-    else:
-        print("NO SCHEDULE SET.", flush=True)
-
     print("Starting long poll...", flush=True)
     try:
         await bot.dp.start_polling(bot.get_bot_instance())

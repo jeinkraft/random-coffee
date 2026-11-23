@@ -1,8 +1,11 @@
 import os
+from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import BaseFilter, Command
 from aiogram.types import CallbackQuery, ChatJoinRequest, InlineKeyboardButton, InlineKeyboardMarkup
+
+from storage import Database
 
 
 CHAT_ID: int = 0
@@ -13,25 +16,39 @@ dp = Dispatcher()
 
 def _create_ssl_context():
     import ssl
-    
+
     # Try certifi first (pip-installed Python on macOS doesn't have system certs)
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
     except ImportError:
         pass
-    
+
     # Try system defaults
     try:
         return ssl.create_default_context()
     except Exception:
         pass
-    
+
     # Last resort: disable verification
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+async def _get_admin_ids(bot: Bot) -> set[int]:
+    """Fetch admin user IDs with retries to survive transient Telegram/network errors."""
+    import asyncio
+    last_exc = None
+    for attempt in range(3):
+        try:
+            members = await bot.get_chat_administrators(chat_id=CHAT_ID)
+            return {m.user.id for m in members}
+        except Exception as e:
+            last_exc = e
+            await asyncio.sleep(0.5 * (attempt + 1))
+    raise last_exc
 
 
 class IsAllowedContext(BaseFilter):
@@ -42,10 +59,15 @@ class IsAllowedContext(BaseFilter):
             return True
         if message.chat.type == "private":
             try:
-                admins = await bot.get_chat_administrators(chat_id=CHAT_ID)
-                return any(a.user.id == message.from_user.id for a in admins)
-            except Exception:
+                admin_ids = await _get_admin_ids(bot)
+                ok = message.from_user.id in admin_ids
+                if not ok:
+                    print(f"[IsAllowedContext] DENY private user={message.from_user.id} not in {len(admin_ids)} admins")
+                return ok
+            except Exception as e:
+                print(f"[IsAllowedContext] ERROR get_chat_administrators: {e}")
                 return False
+        print(f"[IsAllowedContext] DENY chat={message.chat.id} type={message.chat.type} not CHAT_ID and not private")
         return False
 
 
@@ -53,19 +75,22 @@ class IsAdmin(BaseFilter):
     """Проверяет, что пользователь является администратором группы CHAT_ID."""
     async def __call__(self, message: types.Message, bot: Bot) -> bool:
         try:
-            members = await bot.get_chat_administrators(chat_id=CHAT_ID)
-            return any(m.user.id == message.from_user.id for m in members)
-        except Exception:
+            admin_ids = await _get_admin_ids(bot)
+            ok = message.from_user.id in admin_ids
+            if not ok:
+                print(f"[IsAdmin] DENY user={message.from_user.id} not in {len(admin_ids)} admins")
+            return ok
+        except Exception as e:
+            print(f"[IsAdmin] ERROR get_chat_administrators: {e}")
             return False
 
 
 def setup(bot_token: str, chat_id: str):
     global CHAT_ID, _bot
     CHAT_ID = int(chat_id)
-    
+
     from aiogram.client.session.aiohttp import AiohttpSession
-    session = AiohttpSession()
-    _bot = Bot(token=bot_token, session=session)
+    _bot = Bot(token=bot_token, session=AiohttpSession())
 
 
 async def check_admin(from_user_id: int) -> bool:
@@ -193,80 +218,184 @@ async def cmd_help(message: types.Message):
 
 @dp.message(Command("config"), IsAllowedContext(), IsAdmin())
 async def cmd_config(message: types.Message):
+    await message.answer(
+        "📅 Управление расписанием:\n\n"
+        "/schedule <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm> [повтор_дней]\n  — добавить цикл в расписание (по умолчанию повтор каждые 7 дней)\n\n"
+        "/update <N> <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm>\n  — изменить N-й цикл\n\n"
+        "/delete <N>\n  — удалить N-й цикл из расписания\n\n"
+        "/list-schedule\n  — показать все запланированные циклы\n\n"
+        "Примеры:\n"
+        "/schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
+        "/update 3 10.01.2027 14:00 15.01.2027 18:00\n"
+        "/delete 2"
+    )
+
+
+# ===================== SCHEDULE MANAGEMENT COMMANDS =====================
+
+
+@dp.message(Command("list-schedule"), IsAllowedContext(), IsAdmin())
+async def cmd_list_schedule(message: types.Message):
     from storage import Database
     db = Database()
+    entries = db.get_all_entries()
+
+    if not entries:
+        await message.answer("❌ Расписание пустое.")
+        return
+
+    lines = ["📅 Запланированные циклы:"]
+    for entry in entries:
+        status_map = {
+            "upcoming": "⏳",
+            "active": "🟢",
+            "published": "✅",
+            "completed": "❌"
+        }
+        icon = status_map.get(entry["status"], "❓")
+        rtext = f", повтор каждые {entry['repeat_interval_days']} дней" if entry["repeat_interval_days"] > 0 else ""
+        lines.append(f"{icon} #{entry['cycle_number']}: регистрация {entry['join_start']}, пары {entry['pairs_time']}{rtext}")
+
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("schedule"), IsAllowedContext(), IsAdmin())
+async def cmd_add_schedule(message: types.Message):
+    """Добавить новый цикл в расписание."""
+    from scheduler import get_scheduler
+
+    tokens = message.text.split()
+    if len(tokens) < 5:
+        await message.answer(
+            "Формат: /schedule <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm> [повтор_дней]\n"
+            "Пример: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
+            "Для однократного цикла: /schedule 10.12.2026 14:00 15.12.2026 18:00 0"
+        )
+        return
+
+    join_str = f"{tokens[1]} {tokens[2]}"
+    pairs_str = f"{tokens[3]} {tokens[4]}"
+    try:
+        repeat_days = int(tokens[5]) if len(tokens) > 5 else 7
+    except ValueError:
+        await message.answer("❌ Повтор должен быть целым числом дней.")
+        return
+
+    try:
+        datetime.strptime(join_str, "%d.%m.%Y %H:%M")
+        datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
+    except ValueError:
+        await message.answer("❌ Неверный формат даты. Используйте DD.MM.YYYY HH:mm (например, 10.12.2026 14:00)")
+        return
+
+    db = Database()
+    cycle_num = db.next_cycle_number()
+
+    success = db.add_schedule_entry(cycle_num, join_str, pairs_str, repeat_days)
+    if not success:
+        await message.answer(f"❌ Цикл #{cycle_num} уже существует в расписании.")
+        return
+
+    # Если планировщик работает — сразу добавляем job
+    sched = get_scheduler()
+    if sched and sched.scheduler and sched.scheduler.running:
+        await sched.add_job_for_cycle(cycle_num, join_str, pairs_str, repeat_days)
+
+    rtext = f", повтор каждые {repeat_days} дней" if repeat_days > 0 else " (без повторов)"
+    await message.answer(
+        f"✅ Цикл #{cycle_num} добавлен:\n"
+        f"Регистрация: {join_str}\n"
+        f"Пары: {pairs_str}{rtext}"
+    )
+
+
+@dp.message(Command("update"), IsAllowedContext(), IsAdmin())
+async def cmd_update_schedule(message: types.Message):
+    """Изменить существующий цикл по номеру."""
+    from scheduler import get_scheduler
+
+    tokens = message.text.split()
+    if len(tokens) < 6:
+        await message.answer(
+            "Формат: /update <N> <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm>\n"
+            "Пример: /update 3 10.01.2027 14:00 15.01.2027 18:00"
+        )
+        return
+
+    try:
+        cycle_num = int(tokens[1])
+    except ValueError:
+        await message.answer("❌ N должно быть числом.")
+        return
+
+    join_str = f"{tokens[2]} {tokens[3]}"
+    pairs_str = f"{tokens[4]} {tokens[5]}"
+
+    try:
+        datetime.strptime(join_str, "%d.%m.%Y %H:%M")
+        datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
+    except ValueError:
+        await message.answer("❌ Неверный формат даты. Используйте DD.MM.YYYY HH:mm")
+        return
+
+    changes = {"join_start": join_str}
+    if pairs_str:
+        changes["pairs_time"] = pairs_str
+
+    db = Database()
+    changed = db.update_schedule_entry(cycle_num, **changes)
+    if not changed:
+        existing = db.get_all_entries()
+        nums = ", ".join(str(e["cycle_number"]) for e in existing)
+        await message.answer(f"❌ Цикл #{cycle_num} не найден. Доступные: {nums}")
+        return
+
+    # Перезапускаем job если нужно
+    sched = get_scheduler()
+    if sched and sched.scheduler and sched.scheduler.running:
+        old = db.get_all_entries()
+        entry = next((e for e in old if e["cycle_number"] == cycle_num), None)
+        if entry:
+            new_repeat = int(tokens[6]) if len(tokens) > 6 and tokens[6].isdigit() else None
+            await sched.update_job_for_cycle(
+                cycle_num, join_str, pairs_str, new_repeat
+            )
+
+    rtext = f"\nСтарт: {join_str}, Пары: {pairs_str}" if pairs_str else f"\nНовое время старта: {join_str}"
+    await message.answer(f"✅ Цикл #{cycle_num} обновлён{rtext}")
+
+
+@dp.message(Command("delete"), IsAllowedContext(), IsAdmin())
+async def cmd_delete_schedule(message: types.Message):
+    """Удалить цикл из расписания."""
+    from scheduler import get_scheduler
 
     tokens = message.text.split()
     if len(tokens) < 2:
-        schedule = db.get_schedule()
-        if schedule:
-            repeat_text = "без повторов" if schedule["repeat_interval_days"] == 0 else f"каждые {schedule['repeat_interval_days']} дней"
-            await message.answer(
-                f"📅 Расписание:\n"
-                f"Старт: {schedule['join_start']}\n"
-                f"Пары: {schedule['pairs_time']}\n"
-                f"Повтор: {repeat_text}"
-            )
-        else:
-            await message.answer("❌ Расписание не задано.")
+        await message.answer("Формат: /delete <N>\nПример: /delete 2")
         return
 
-    subcommand = tokens[1]
+    try:
+        cycle_num = int(tokens[1])
+    except ValueError:
+        await message.answer("❌ N должно быть числом.")
+        return
 
-    if subcommand == "show":
-        schedule = db.get_schedule()
-        if schedule:
-            repeat_text = "без повторов" if schedule["repeat_interval_days"] == 0 else f"каждые {schedule['repeat_interval_days']} дней"
-            await message.answer(
-                f"📅 Расписание:\n"
-                f"Старт: {schedule['join_start']}\n"
-                f"Пары: {schedule['pairs_time']}\n"
-                f"Повтор: {repeat_text}"
-            )
-        else:
-            await message.answer("❌ Расписание не задано.")
+    db = Database()
+    removed = db.remove_schedule_entry(cycle_num)
+    if not removed:
+        existing = db.get_all_entries()
+        nums = ", ".join(str(e["cycle_number"]) for e in existing)
+        await message.answer(f"❌ Цикл #{cycle_num} не найден. Доступные: {nums}")
+        return
 
-    elif subcommand == "schedule":
-        if len(tokens) < 6:
-            await message.answer(
-                "Формат: /config schedule YYYY-MM-DD HH:mm YYYY-MM-DD HH:mm [repeat_days]\n"
-                "Пример: /config schedule 2024-11-25 10:00 2024-11-28 18:00 7\n"
-                "Для однократного цикла (без повторов): /config schedule 2024-11-25 10:00 2024-11-28 18:00 0"
-            )
-            return
+    # Удаляем jobs из планировщика
+    sched = get_scheduler()
+    if sched and sched.scheduler and sched.scheduler.running:
+        await sched.remove_job_for_cycle(cycle_num)
 
-        join_start = f"{tokens[2]} {tokens[3]}"
-        pairs_time = f"{tokens[4]} {tokens[5]}"
-        repeat_days = int(tokens[6]) if len(tokens) > 6 else 7
+    await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания.")
 
-        # Validate dates
-        try:
-            from datetime import datetime
-            datetime.strptime(join_start, "%Y-%m-%d %H:%M")
-            datetime.strptime(pairs_time, "%Y-%m-%d %H:%M")
-        except ValueError:
-            await message.answer("❌ Неверный формат даты. Используйте YYYY-MM-DD HH:mm (например, 2024-11-25 10:00)")
-            return
-
-        existing = db.get_schedule()
-        if existing:
-            db.update_schedule(join_start, pairs_time, repeat_days)
-        else:
-            db.set_schedule(join_start, pairs_time, repeat_days)
-
-        # Перезапускаем планировщик с новым расписанием
-        from scheduler import get_scheduler
-        sched = get_scheduler()
-        if sched:
-            await sched.restart()
-
-        repeat_text = "без повторов" if repeat_days == 0 else f"каждые {repeat_days} дней"
-        await message.answer(
-            f"✅ Расписание обновлено:\n"
-            f"Старт: {join_start}\n"
-            f"Пары: {pairs_time}\n"
-            f"Повтор: {repeat_text}"
-        )
 
 
 @dp.message(Command("disable"), IsAllowedContext(), IsAdmin())
@@ -324,7 +453,8 @@ async def cmd_my_history(message: types.Message):
 
 @dp.errors()
 async def error_handler(event: types.ErrorEvent):
-    print(f"[ERROR] {event.exception}")
+    import traceback
+    print(f"[ERROR] {event.exception}\n{traceback.format_exc()}")
 
 
 @dp.message()

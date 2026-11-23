@@ -10,26 +10,21 @@ def get_scheduler():
     return _active_scheduler
 
 
+def _parse_dt(s: str) -> datetime:
+    """Parse a stored schedule datetime. Accepts DD.MM.YYYY HH:mm (bot format)
+    and YYYY-MM-DD HH:mm (legacy)."""
+    s = s.strip()
+    for fmt in ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported datetime format: {s!r}")
+
+
 class CycleScheduler:
     def __init__(self):
         self.scheduler = None
-
-    async def load_schedule(self):
-        from storage import Database
-        db = Database()
-        return db.get_schedule()
-
-    async def _get_or_create_cycle(self):
-        from storage import Database
-        db = Database()
-        active = db.get_active_cycle()
-        if active:
-            return active
-        try:
-            new_num = db.increment_cycle_number()
-            return {"cycle_number": new_num}
-        except Exception:
-            return None
 
     async def send_start_message(self, cycle_number: int):
         from bot import CHAT_ID, get_bot_instance
@@ -37,16 +32,28 @@ class CycleScheduler:
         from storage import Database
 
         db = Database()
+
+        # Delete previous start message if it exists (e.g. from previous schedule)
+        existing = db.get_cycle_with_message_id(cycle_number)
+        if existing and existing.get("start_message_id"):
+            try:
+                await get_bot_instance().delete_message(
+                    chat_id=CHAT_ID, message_id=existing["start_message_id"]
+                )
+                print(f"[SCHEDULER] Deleted old start message (id={existing['start_message_id']}) for cycle #{cycle_number}")
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to delete old message: {e}")
+
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Участвую!", callback_data=f"join_{cycle_number}")]
         ])
-        text = f"🎲 *Random Coffee #{cycle_number}* — новый цикл!\n\nХочешь участвовать? Жми кнопку 👇\n<i>Нажимая кнопку, вы соглашаетесь на публикацию вашего @username в чате</i>"
+        text = f"🎲 *Random Coffee #{cycle_number}* — новый цикл!\n\nХочешь участвовать? Жми кнопку 👇\n\nНажимая кнопку, вы соглашаетесь на публикацию вашего @username в чате"
         try:
             msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb)
+            db.set_start_message_id(cycle_number, msg.message_id)
+            db.set_entry_status(cycle_number, "active")
         except Exception as e:
             print(f"[SCHEDULER] Error sending start message: {e}")
-
-        db.set_cycle_status(cycle_number, "registration")
 
     async def execute_pairing(self, cycle_number: int):
         from bot import CHAT_ID, get_bot_instance
@@ -69,7 +76,10 @@ class CycleScheduler:
                     chat_id=CHAT_ID,
                     text="К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
                 )
+            db.set_entry_status(cycle_number, "completed")
             db.set_cycle_status(cycle_number, "completed")
+            db.cleanup_old_pairs()
+            db.cleanup_inactive_users()
             return
 
         existing_pairs = db.get_existing_pairs_last_year()
@@ -114,12 +124,22 @@ class CycleScheduler:
 
         message_text = "\n".join(lines)
 
-        try:
-            await get_bot_instance().send_message(chat_id=CHAT_ID, text=message_text, parse_mode="Markdown")
-        except Exception as e:
-            print(f"[SCHEDULER] Error publishing pairs: {e}")
+        sent = False
+        for parse_mode in ("Markdown", None):
+            try:
+                await get_bot_instance().send_message(
+                    chat_id=CHAT_ID, text=message_text, parse_mode=parse_mode
+                )
+                sent = True
+                break
+            except Exception as e:
+                print(f"[SCHEDULER] Error publishing pairs (parse_mode={parse_mode}): {e}")
+
+        if not sent:
+            print(f"[SCHEDULER] FAILED to publish pairs for cycle #{cycle_number}; text was:\n{message_text}")
 
         db.set_cycle_status(cycle_number, "published")
+        db.set_entry_status(cycle_number, "published")
         db.cleanup_old_pairs()
         db.cleanup_inactive_users()
 
@@ -133,93 +153,243 @@ class CycleScheduler:
             pairs_dt += timedelta(days=repeat_days)
         return join_dt, pairs_dt
 
-    async def _find_or_create_cycle(self):
-        """Возвращает pending/registration цикл или создаёт следующий."""
+    def _job_exists(self, job_id: str) -> bool:
+        """Check if a specific job ID already exists."""
+        return any(j.id == job_id for j in self.scheduler.get_jobs())
+
+    async def add_job_for_cycle(self, cycle_number: int, join_start: str, pairs_time: str, repeat_days: int):
+        """Add jobs for a new schedule entry."""
         from storage import Database
+
         db = Database()
-        
-        # Сначала ищем активный (registration) — обычно это текущий цикл
-        existing = db.get_active_cycle()
-        if existing:
-            return existing['cycle_number']
-        
-        # Ищем любой pending — возможно был создан при /config schedule без отправки сообщения
-        conn = db._get_connection()
         try:
-            cur = conn.execute(
-                "SELECT cycle_number FROM cycles WHERE status='pending' ORDER BY cycle_number DESC LIMIT 1"
-            )
-            row = cur.fetchone()
-            if row:
-                return row[0]
-            
-            # Нет активных — создаём новый
-            cur2 = conn.execute("SELECT MAX(cycle_number) FROM cycles")
-            max_num = cur2.fetchone()[0] or 0
+            join_dt = _parse_dt(join_start)
+            pairs_dt = _parse_dt(pairs_time)
+        except ValueError:
+            print(f"[SCHEDULER] Invalid date format for cycle #{cycle_number}")
+            return False
+
+        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
+
+        start_job_id = f"start_{cycle_number}"
+        pair_job_id = f"pairing_{cycle_number}"
+
+        # Create cycles table entry if needed
+        conn = db._get_connection()
+        cur = conn.execute("SELECT cycle_number FROM cycles WHERE cycle_number=?", (cycle_number,))
+        if not cur.fetchone():
             conn.execute(
                 "INSERT INTO cycles (cycle_number, status) VALUES (?, 'pending')",
-                (max_num + 1,),
+                (cycle_number,),
             )
             conn.commit()
-            print(f"[SCHEDULER] Created new cycle #{max_num + 1}")
-            return max_num + 1
-        finally:
-            conn.close()
-    
+        conn.close()
+
+        if not self._job_exists(start_job_id):
+            self.scheduler.add_job(
+                func=self.send_start_message,
+                trigger=DateTrigger(run_date=join_dt),
+                id=start_job_id,
+                args=[cycle_number],
+            )
+            print(f"[SCHEDULER] Added start job for cycle #{cycle_number}: {join_dt}")
+        else:
+            print(f"[SCHEDULER] Start job for cycle #{cycle_number} already exists")
+
+        if not self._job_exists(pair_job_id):
+            self.scheduler.add_job(
+                func=self.execute_pairing,
+                trigger=DateTrigger(run_date=pairs_dt),
+                id=pair_job_id,
+                args=[cycle_number],
+            )
+            print(f"[SCHEDULER] Added pairing job for cycle #{cycle_number}: {pairs_dt}")
+        else:
+            print(f"[SCHEDULER] Pairing job for cycle #{cycle_number} already exists")
+
+        return True
+
+    async def remove_job_for_cycle(self, cycle_number: int):
+        """Remove all jobs for a given cycle."""
+        start_job_id = f"start_{cycle_number}"
+        pair_job_id = f"pairing_{cycle_number}"
+
+        removed = []
+        for job_id in [start_job_id, pair_job_id]:
+            try:
+                self.scheduler.remove_job(job_id)
+                removed.append(job_id)
+            except Exception:
+                pass
+
+        if removed:
+            print(f"[SCHEDULER] Removed jobs for cycle #{cycle_number}: {removed}")
+
+    async def update_job_for_cycle(self, cycle_number: int, join_start: str | None, pairs_time: str | None, repeat_days: int | None):
+        """Update an existing job with new dates."""
+        from storage import Database
+        from apscheduler.triggers.date import DateTrigger
+
+        db = Database()
+        entry = db.get_all_entries()
+        matching = [e for e in entry if e["cycle_number"] == cycle_number]
+        if not matching:
+            print(f"[SCHEDULER] No entry found for cycle #{cycle_number}")
+            return False
+
+        entry = matching[0]
+
+        # Use provided values or keep existing
+        new_join = join_start or entry["join_start"]
+        new_pairs = pairs_time or entry["pairs_time"]
+        new_repeat = repeat_days if repeat_days is not None else entry["repeat_interval_days"]
+
+        try:
+            join_dt = _parse_dt(new_join)
+            pairs_dt = _parse_dt(new_pairs)
+        except ValueError:
+            print(f"[SCHEDULER] Invalid date format for cycle #{cycle_number}")
+            return False
+
+        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, new_repeat)
+
+        start_job_id = f"start_{cycle_number}"
+        pair_job_id = f"pairing_{cycle_number}"
+
+        try:
+            self.scheduler.reschedule_job(
+                start_job_id, run_time=join_dt
+            )
+            print(f"[SCHEDULER] Updated start time for cycle #{cycle_number} to {join_dt}")
+        except Exception as e:
+            print(f"[SCHEDULER] Failed to reschedule start job: {e}")
+
+        try:
+            self.scheduler.reschedule_job(
+                pair_job_id, run_time=pairs_dt
+            )
+            print(f"[SCHEDULER] Updated pairing time for cycle #{cycle_number} to {pairs_dt}")
+        except Exception as e:
+            print(f"[SCHEDULER] Failed to reschedule pairing job: {e}")
+
+        return True
+
+    async def resync_jobs(self):
+        """Sync all scheduled jobs with DB entries. Remove missing, add missing."""
+        db = Database()
+        entries = db.get_all_entries()
+        current_jobs = self.scheduler.get_jobs()
+
+        active_job_ids = {job.id for job in current_jobs} if current_jobs else set()
+        desired_job_ids = set()
+
+        for entry in entries:
+            cn = entry["cycle_number"]
+            status = entry["status"]
+
+            if status in ("upcoming", "active"):
+                desired_job_ids.add(f"start_{cn}")
+                desired_job_ids.add(f"pairing_{cn}")
+            elif status in ("published", "completed"):
+                continue
+
+        # Remove jobs that shouldn't exist
+        to_remove = active_job_ids - desired_job_ids
+        for job_id in to_remove:
+            try:
+                self.scheduler.remove_job(job_id)
+                print(f"[SCHEDULER] Synced out removed job: {job_id}")
+            except Exception:
+                pass
+
+        # Add jobs that are missing
+        for entry in entries:
+            cn = entry["cycle_number"]
+            if entry["status"] in ("upcoming", "active"):
+                await self.add_job_for_cycle(cn, entry["join_start"], entry["pairs_time"], entry["repeat_interval_days"])
+
+        active_jobs = [j.id for j in self.scheduler.get_jobs()]
+        print(f"[SCHEDULER] Synced jobs ({len(entries)} entries, {len(active_jobs)} jobs): {active_jobs}")
+
     async def start(self):
         global _active_scheduler
         _active_scheduler = self
         await self.restart()
 
     async def restart(self):
-        """Перезапуск планировщика с текущим расписанием из БД."""
+        """Full restart of the scheduler with all entries synced."""
         old_sched = self.scheduler
         if old_sched and old_sched.running:
             old_sched.shutdown(wait=False)
-        
+
         self.scheduler = AsyncIOScheduler()
 
-        sched_cfg = await self.load_schedule()
-        if not sched_cfg:
-            print("[SCHEDULER] No schedule found in DB.")
-            return
-
-        try:
-            join_dt = datetime.strptime(sched_cfg["join_start"], "%Y-%m-%d %H:%M")
-            pairs_dt = datetime.strptime(sched_cfg["pairs_time"], "%Y-%m-%d %H:%M")
-        except ValueError:
-            print("[SCHEDULER] Invalid date format in schedule.")
-            return
-
-        repeat_days = sched_cfg.get("repeat_interval_days", 7)
-        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
+        sched_cfg = await self.load_old_schedule()
+        has_old = False
+        if sched_cfg:
+            print("[SCHEDULER] Loaded legacy single-row schedule")
 
         from storage import Database
         db = Database()
-        cycle_number = await self._find_or_create_cycle()
-        print(f"[SCHEDULER] Using cycle #{cycle_number} for new schedule")
+        entries = db.get_upcoming_entries()
 
-        # Remove any existing jobs before adding new ones (prevents duplicates)
-        self.scheduler.remove_all_jobs()
+        if not entries and not sched_cfg:
+            print("[SCHEDULER] No schedule found in DB.")
 
-        self.scheduler.add_job(
-            func=self.send_start_message,
-            trigger=DateTrigger(run_date=join_dt),
-            id=f"start_{cycle_number}",
-            args=[cycle_number],
-        )
-        self.scheduler.add_job(
-            func=self.execute_pairing,
-            trigger=DateTrigger(run_date=pairs_dt),
-            id=f"pairing_{cycle_number}",
-            args=[cycle_number],
-        )
+        # If no entries yet, create from old schedule row
+        elif not entries and sched_cfg:
+            next_cnr = db.next_cycle_number()
+            repeat = sched_cfg.get("repeat_interval_days", 7)
+            join_dt, pairs_dt = self._advance_schedule(
+                _parse_dt(sched_cfg["join_start"]),
+                _parse_dt(sched_cfg["pairs_time"]),
+                repeat
+            )
+            db.add_schedule_entry(next_cnr, sched_cfg["join_start"], sched_cfg["pairs_time"], repeat)
+            entries = [{
+                "cycle_number": next_cnr,
+                "join_start": sched_cfg["join_start"],
+                "pairs_time": sched_cfg["pairs_time"],
+                "repeat_interval_days": repeat,
+                "status": "upcoming"
+            }]
+            await self.add_job_for_cycle(
+                next_cnr, sched_cfg["join_start"], sched_cfg["pairs_time"], repeat
+            )
+            print(f"[SCHEDULER] Created entry #{next_cnr} from old schedule")
+        else:
+            for entry in entries:
+                await self.add_job_for_cycle(
+                    entry["cycle_number"],
+                    entry["join_start"],
+                    entry["pairs_time"],
+                    entry["repeat_interval_days"],
+                )
+
+        # Always start the scheduler, even with zero jobs, so that later
+        # /schedule calls can register jobs into a running scheduler.
         self.scheduler.start()
-        print(f"[SCHEDULER] Scheduled for cycle #{cycle_number}:")
-        print(f"  Start: {join_dt}")
-        print(f"  Pairing: {pairs_dt}")
-        print(f"  Repeat every: {repeat_days} days")
-        print(f"  Active jobs: {[j.id for j in self.scheduler.get_jobs()]}")
+        jobs = [j.id for j in self.scheduler.get_jobs()]
+        print(f"[SCHEDULER] Started with {len(entries) if entries else 0} entries, {len(jobs)} jobs: {jobs}")
+
+    async def load_old_schedule(self):
+        from storage import Database
+        db = Database()
+        conn = db._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
+            )
+            row = cursor.fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {
+            "join_start": row[0],
+            "pairs_time": row[1],
+            "repeat_interval_days": row[2] if row[2] is not None else 7,
+        }
 
     def shutdown(self):
         if self.scheduler:

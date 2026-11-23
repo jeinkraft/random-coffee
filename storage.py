@@ -34,12 +34,23 @@ class Database:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
+                CREATE TABLE IF NOT EXISTS schedule_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cycle_number INTEGER UNIQUE NOT NULL,
+                    join_start TEXT NOT NULL,
+                    pairs_time TEXT NOT NULL,
+                    repeat_interval_days INTEGER DEFAULT 7,
+                    status TEXT DEFAULT 'upcoming'
+                        CHECK (status IN ('upcoming', 'active', 'published', 'completed'))
+                );
+
                 CREATE TABLE IF NOT EXISTS cycles (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     cycle_number INTEGER UNIQUE NOT NULL,
                     started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     status TEXT DEFAULT 'pending'
                         CHECK (status IN ('pending', 'registration', 'pairing', 'published', 'completed')),
+                    start_message_id INTEGER,
                     join_deadline TEXT,
                     pairs_deadline TEXT
                 );
@@ -65,66 +76,134 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_pair_lookup ON pair_history(user_a_id, user_b_id, created_at);
             """)
+
+            # Migrate old single-row schedule → first entry in schedule_entries
+            try:
+                cur1 = conn.execute(
+                    "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
+                )
+                row = cur1.fetchone()
+                if row:
+                    max_cnr = conn.execute("SELECT MAX(cycle_number) FROM schedule_entries").fetchone()[0] or 0
+                    new_num = max_cnr + 1
+                    conn.execute(
+                        """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, status)
+                           VALUES (?, ?, ?, ?, 'upcoming')""",
+                        (new_num, row[0], row[1], row[2] or 7),
+                    )
+                    print(f"[DB] Migrated old schedule to entries#{new_num}")
+            except Exception:
+                pass
+
             conn.commit()
         finally:
             conn.close()
 
-    # ---- SCHEDULES ----
+    # ---- SCHEDULE ENTRIES (multi-cycle support) ----
 
-    def get_schedule(self) -> dict | None:
+    def add_schedule_entry(self, cycle_number: int, join_start: str, pairs_time: str, repeat_interval_days: int = 7) -> bool:
+        """Add a new schedule entry (next cycle)."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, status)
+                   VALUES (?, ?, ?, ?, 'upcoming')""",
+                (cycle_number, join_start, pairs_time, repeat_interval_days),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            print(f"[DB] Schedule entry #{cycle_number} already exists")
+            return False
+
+    def update_schedule_entry(self, cycle_number: int, join_start: str | None = None, pairs_time: str | None = None, repeat_interval_days: int | None = None) -> bool:
+        """Update an existing schedule entry by cycle_number."""
+        conn = self._get_connection()
+        try:
+            sets = []
+            vals = []
+            if join_start is not None:
+                sets.append("join_start=?")
+                vals.append(join_start)
+            if pairs_time is not None:
+                sets.append("pairs_time=?")
+                vals.append(pairs_time)
+            if repeat_interval_days is not None:
+                sets.append("repeat_interval_days=?")
+                vals.append(repeat_interval_days)
+            if not sets:
+                return False
+            sql = f"UPDATE schedule_entries SET {','.join(sets)} WHERE cycle_number=?"
+            vals.append(cycle_number)
+            cur = conn.execute(sql, vals)
+            changed = cur.rowcount > 0
+            conn.commit()
+            return changed
+        except Exception:
+            return False
+
+    def remove_schedule_entry(self, cycle_number: int) -> bool:
+        """Remove a scheduled entry by cycle_number."""
+        conn = self._get_connection()
+        try:
+            cur = conn.execute("DELETE FROM schedule_entries WHERE cycle_number=?", (cycle_number,))
+            conn.commit()
+            return cur.rowcount > 0
+        except Exception:
+            return False
+
+    def get_all_entries(self) -> list[dict]:
+        """Return all schedule entries sorted by cycle_number."""
         conn = self._get_connection()
         try:
             cursor = conn.execute(
-                "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, status FROM schedule_entries ORDER BY cycle_number"
             )
-            row = cursor.fetchone()
+            rows = cursor.fetchall()
+            return [
+                {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                 "repeat_interval_days": r[3], "status": r[4]}
+                for r in rows
+            ]
         finally:
             conn.close()
 
-        if row is None:
-            return None
-        return {
-            "join_start": row[0],
-            "pairs_time": row[1],
-            "repeat_interval_days": row[2] if row[2] is not None else 7,
-        }
-
-    def set_schedule(
-        self,
-        join_start: str,
-        pairs_time: str,
-        repeat_interval_days: int = 7,
-    ):
+    def get_upcoming_entries(self) -> list[dict]:
+        """Return upcoming entries that haven't been completed/published yet."""
         conn = self._get_connection()
         try:
-            # Ensure exactly one row exists; upsert via INSERT OR REPLACE on id=1
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, status FROM schedule_entries WHERE status='upcoming' ORDER BY cycle_number"
+            )
+            rows = cursor.fetchall()
+            return [
+                {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                 "repeat_interval_days": r[3], "status": r[4]}
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def set_entry_status(self, cycle_number: int, status: str):
+        """Change entry status (upcoming → active → published/completed)."""
+        conn = self._get_connection()
+        try:
             conn.execute(
-                """INSERT INTO schedules (id, join_start, pairs_time, repeat_interval_days)
-                   VALUES (1, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET
-                     join_start=excluded.join_start,
-                     pairs_time=excluded.pairs_time,
-                     repeat_interval_days=excluded.repeat_interval_days""",
-                (join_start, pairs_time, repeat_interval_days),
+                "UPDATE schedule_entries SET status=? WHERE cycle_number=?",
+                (status, cycle_number),
             )
             conn.commit()
         finally:
             conn.close()
 
-    def update_schedule(
-        self,
-        join_start: str,
-        pairs_time: str,
-        repeat_interval_days: int,
-    ):
+    def next_cycle_number(self) -> int:
+        """Get the next free cycle number (incremented from max existing)."""
         conn = self._get_connection()
         try:
-            conn.execute(
-                """UPDATE schedules SET join_start=?, pairs_time=?,
-                   repeat_interval_days=? WHERE id=1""",
-                (join_start, pairs_time, repeat_interval_days),
-            )
-            conn.commit()
+            cur = conn.execute("SELECT MAX(cycle_number) FROM schedule_entries")
+            row = cur.fetchone()
+            max_num = row[0] or 0
+            return max_num + 1
         finally:
             conn.close()
 
@@ -184,16 +263,29 @@ class Database:
         finally:
             conn.close()
 
-    def force_new_cycle(self):
+    def set_start_message_id(self, cycle_number: int, message_id: int | None):
         conn = self._get_connection()
         try:
             conn.execute(
-                "UPDATE cycles SET status='completed' WHERE status IN ('pending', 'registration', 'published')"
+                "UPDATE cycles SET start_message_id=? WHERE cycle_number=?",
+                (message_id, cycle_number),
             )
             conn.commit()
         finally:
             conn.close()
-        return self.increment_cycle_number()
+
+    def get_cycle_with_message_id(self, cycle_number: int) -> dict | None:
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT * FROM cycles WHERE cycle_number=?", (cycle_number,)
+            )
+            row = cursor.fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return dict(row)
 
     def increment_cycle_number(self) -> int:
         conn = self._get_connection()
