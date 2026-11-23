@@ -287,6 +287,23 @@ class Database:
             return None
         return dict(row)
 
+    def get_open_start_messages(self, exclude_cycle_number: int) -> list[dict]:
+        """Возвращает незавершённые циклы с опубликованным сообщением-опросом
+        (start_message_id), кроме исключаемого цикла. Нужен, чтобы перед стартом
+        нового цикла удалить висящие опросы с кнопкой «Участвую»."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, start_message_id FROM cycles "
+                "WHERE start_message_id IS NOT NULL AND cycle_number != ? AND status != 'completed' "
+                "ORDER BY cycle_number DESC",
+                (exclude_cycle_number,),
+            )
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
+        return [{"cycle_number": r[0], "start_message_id": r[1]} for r in rows]
+
     def increment_cycle_number(self) -> int:
         conn = self._get_connection()
         try:

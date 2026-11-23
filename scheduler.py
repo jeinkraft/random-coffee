@@ -33,7 +33,19 @@ class CycleScheduler:
 
         db = Database()
 
-        # Delete previous start message if it exists (e.g. from previous schedule)
+        # Delete any still-open "join" polls from previous cycles so only one
+        # active survey is ever present in the chat (avoids pressing a stale button).
+        for old in db.get_open_start_messages(cycle_number):
+            try:
+                await get_bot_instance().delete_message(
+                    chat_id=CHAT_ID, message_id=old["start_message_id"]
+                )
+                print(f"[SCHEDULER] Deleted old poll (cycle #{old['cycle_number']}, msg id={old['start_message_id']})")
+                db.set_start_message_id(old["cycle_number"], None)
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to delete old poll msg {old['start_message_id']}: {e}")
+
+        # Also clear a stale message id on this cycle if it was restarted.
         existing = db.get_cycle_with_message_id(cycle_number)
         if existing and existing.get("start_message_id"):
             try:
@@ -43,6 +55,7 @@ class CycleScheduler:
                 print(f"[SCHEDULER] Deleted old start message (id={existing['start_message_id']}) for cycle #{cycle_number}")
             except Exception as e:
                 print(f"[SCHEDULER] Failed to delete old message: {e}")
+            db.set_start_message_id(cycle_number, None)
 
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Участвую!", callback_data=f"join_{cycle_number}")]
@@ -140,6 +153,19 @@ class CycleScheduler:
 
         db.set_cycle_status(cycle_number, "published")
         db.set_entry_status(cycle_number, "published")
+
+        # Remove the now-stale "join" poll for this finished cycle.
+        own = db.get_cycle_with_message_id(cycle_number)
+        if own and own.get("start_message_id"):
+            try:
+                await get_bot_instance().delete_message(
+                    chat_id=CHAT_ID, message_id=own["start_message_id"]
+                )
+                print(f"[SCHEDULER] Removed join poll (cycle #{cycle_number}, msg id={own['start_message_id']})")
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to remove join poll msg {own['start_message_id']}: {e}")
+            db.set_start_message_id(cycle_number, None)
+
         db.cleanup_old_pairs()
         db.cleanup_inactive_users()
 
