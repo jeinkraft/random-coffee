@@ -259,6 +259,8 @@ class CycleScheduler:
                     print(f"[SCHEDULER] Failed to remove join poll msg {own['start_message_id']}: {e}")
                 db.set_start_message_id(cycle_number, None)
             db.cleanup_old_pairs()
+            audit_log("pairing_too_few", cycle=cycle_number, participants=len(participants),
+                      poll_removed=bool(own and own.get("start_message_id")))
             return
 
         existing_pairs = db.get_existing_pairs_last_year()
@@ -324,6 +326,8 @@ class CycleScheduler:
                 db.add_pair(cycle_number, a, b)
             db.set_cycle_status(cycle_number, "published")
             db.set_entry_status(cycle_number, "published")
+            audit_log("pairing_published", cycle=cycle_number, participants=len(participants),
+                      pairs=len(pairs), solo=1 if solo is not None else 0)
             await self._schedule_next_cycle(cycle_number)
 
         # Remove the now-stale "join" poll for this finished cycle.
