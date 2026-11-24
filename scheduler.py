@@ -89,6 +89,31 @@ def _build_pairs(ids, forbidden):
     return None
 
 
+def _split_into_chunks(header: str, body_lines: list[str], tail: str, limit: int = 3800) -> list[str]:
+    """Pack a header, a list of body lines, and a tail into messages each
+    within Telegram's 4096-char limit (using a safe margin). Body lines are
+    never split; each starts on its own line. The tail is appended to the last
+    message (starting a fresh message if it would not fit)."""
+    chunks: list[str] = []
+    current = header
+    for line in body_lines:
+        candidate = f"{current}\n{line}"
+        if len(candidate) > limit and current != header:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if tail:
+        candidate = f"{current}\n{tail}"
+        if len(candidate) > limit and current != header:
+            chunks.append(current)
+            current = tail
+        else:
+            current = candidate
+    chunks.append(current)
+    return chunks
+
+
 class CycleScheduler:
     def __init__(self):
         self.scheduler = None
@@ -146,15 +171,13 @@ class CycleScheduler:
             if participants:
                 username = participants[0]["username"] or ""
                 user_tag = username if username.startswith("@") else f"@{username}"
-                await get_bot_instance().send_message(
-                    chat_id=CHAT_ID,
-                    text=f"{user_tag} нет пары. Напишите этому участнику, если хотите поучаствовать."
-                )
+                text = f"{user_tag} нет пары. Напишите этому участнику, если хотите поучаствовать."
             else:
-                await get_bot_instance().send_message(
-                    chat_id=CHAT_ID,
-                    text="К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
-                )
+                text = "К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
+            try:
+                await get_bot_instance().send_message(chat_id=CHAT_ID, text=text)
+            except Exception as e:
+                print(f"[SCHEDULER] Error notifying empty cycle #{cycle_number}: {e}")
             db.set_entry_status(cycle_number, "completed")
             db.set_cycle_status(cycle_number, "completed")
             db.cleanup_old_pairs()
@@ -189,33 +212,35 @@ class CycleScheduler:
             username = id_to_user.get(uid) or ""
             return username if username.startswith("@") else (f"@{username}" if username else f"User {uid}")
 
-        lines = [f"🎲 *Random Coffee #{cycle_number} — пары готовы!*", ""]
+        header = f"🎲 *Random Coffee #{cycle_number} — пары готовы!*"
+        pair_lines = [f"Пара {idx+1}: {_label(a)} и {_label(b)}" for idx, (a, b) in enumerate(pairs)]
+        tail = ""
+        if solo is not None or note:
+            parts = []
+            if solo is not None:
+                parts.append(f"{_label(solo)} нет пары. Напишите этому участнику, если хотите поучаствовать.")
+            if note:
+                parts.append(note.strip())
+            tail = "\n".join(parts)
 
-        for idx, (a, b) in enumerate(pairs):
-            lines.append(f"Пара {idx+1}: {_label(a)} и {_label(b)}")
+        chunks = _split_into_chunks(header, pair_lines, tail)
 
-        if solo is not None:
-            lines.append("")
-            lines.append(f"{_label(solo)} нет пары. Напишите этому участнику, если хотите поучаствовать.")
+        async def _send_chunk(text):
+            for parse_mode in ("Markdown", None):
+                try:
+                    await get_bot_instance().send_message(
+                        chat_id=CHAT_ID, text=text, parse_mode=parse_mode
+                    )
+                    return True
+                except Exception as e:
+                    print(f"[SCHEDULER] Error publishing chunk (parse_mode={parse_mode}): {e}")
+            return False
 
-        if note:
-            lines.append(note)
-
-        message_text = "\n".join(lines)
-
-        sent = False
-        for parse_mode in ("Markdown", None):
-            try:
-                await get_bot_instance().send_message(
-                    chat_id=CHAT_ID, text=message_text, parse_mode=parse_mode
-                )
-                sent = True
-                break
-            except Exception as e:
-                print(f"[SCHEDULER] Error publishing pairs (parse_mode={parse_mode}): {e}")
-
-        if not sent:
-            print(f"[SCHEDULER] FAILED to publish pairs for cycle #{cycle_number}; text was:\n{message_text}")
+        sent = True
+        for chunk in chunks:
+            if not await _send_chunk(chunk):
+                sent = False
+                print(f"[SCHEDULER] FAILED chunk for cycle #{cycle_number}:\n{chunk}")
 
         if sent:
             for (a, b) in pairs:
