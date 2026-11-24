@@ -184,6 +184,24 @@ class Database:
         finally:
             conn.close()
 
+    def get_incomplete_entries(self) -> list[dict]:
+        """Return entries that still need scheduler jobs: both upcoming cycles
+        and cycles whose registration is already open (status='active'). Used on
+        restart so an in-progress cycle is not silently dropped."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, status FROM schedule_entries WHERE status IN ('upcoming', 'active') ORDER BY cycle_number"
+            )
+            rows = cursor.fetchall()
+            return [
+                {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                 "repeat_interval_days": r[3], "status": r[4]}
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
     def set_entry_status(self, cycle_number: int, status: str):
         """Change entry status (upcoming → active → published/completed)."""
         conn = self._get_connection()

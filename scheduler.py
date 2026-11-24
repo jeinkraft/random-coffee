@@ -252,8 +252,16 @@ class CycleScheduler:
         """Check if a specific job ID already exists."""
         return any(j.id == job_id for j in self.scheduler.get_jobs())
 
-    async def add_job_for_cycle(self, cycle_number: int, join_start: str, pairs_time: str, repeat_days: int):
-        """Add jobs for a new schedule entry."""
+    async def add_job_for_cycle(self, cycle_number: int, join_start: str, pairs_time: str, repeat_days: int, add_start: bool = True, advance: bool = True):
+        """Add jobs for a new schedule entry.
+
+        add_start=False: skip the start (registration-open) job — used when
+        restoring an already-active cycle on restart, where registration has
+        already opened and must not be re-opened.
+        advance=False: do not roll past dates forward — for an already-open
+        cycle we must keep its current registration window instead of skipping
+        it to the next repeat interval.
+        """
         from storage import Database
 
         db = Database()
@@ -264,7 +272,8 @@ class CycleScheduler:
             print(f"[SCHEDULER] Invalid date format for cycle #{cycle_number}")
             return False
 
-        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
+        if advance:
+            join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
 
         start_job_id = f"start_{cycle_number}"
         pair_job_id = f"pairing_{cycle_number}"
@@ -280,7 +289,7 @@ class CycleScheduler:
             conn.commit()
         conn.close()
 
-        if not self._job_exists(start_job_id):
+        if add_start and not self._job_exists(start_job_id):
             self.scheduler.add_job(
                 func=self.send_start_message,
                 trigger=DateTrigger(run_date=join_dt),
@@ -288,6 +297,8 @@ class CycleScheduler:
                 args=[cycle_number],
             )
             print(f"[SCHEDULER] Added start job for cycle #{cycle_number}: {join_dt}")
+        elif not add_start:
+            print(f"[SCHEDULER] Skipped start job for active cycle #{cycle_number}")
         else:
             print(f"[SCHEDULER] Start job for cycle #{cycle_number} already exists")
 
@@ -382,8 +393,10 @@ class CycleScheduler:
             cn = entry["cycle_number"]
             status = entry["status"]
 
-            if status in ("upcoming", "active"):
+            if status == "upcoming":
                 desired_job_ids.add(f"start_{cn}")
+                desired_job_ids.add(f"pairing_{cn}")
+            elif status == "active":
                 desired_job_ids.add(f"pairing_{cn}")
             elif status in ("published", "completed"):
                 continue
@@ -400,7 +413,12 @@ class CycleScheduler:
         # Add jobs that are missing
         for entry in entries:
             cn = entry["cycle_number"]
-            if entry["status"] in ("upcoming", "active"):
+            if entry["status"] == "active":
+                await self.add_job_for_cycle(
+                    cn, entry["join_start"], entry["pairs_time"],
+                    entry["repeat_interval_days"], add_start=False, advance=False,
+                )
+            elif entry["status"] == "upcoming":
                 await self.add_job_for_cycle(cn, entry["join_start"], entry["pairs_time"], entry["repeat_interval_days"])
 
         active_jobs = [j.id for j in self.scheduler.get_jobs()]
@@ -426,7 +444,7 @@ class CycleScheduler:
 
         from storage import Database
         db = Database()
-        entries = db.get_upcoming_entries()
+        entries = db.get_incomplete_entries()
 
         if not entries and not sched_cfg:
             print("[SCHEDULER] No schedule found in DB.")
@@ -454,12 +472,24 @@ class CycleScheduler:
             print(f"[SCHEDULER] Created entry #{next_cnr} from old schedule")
         else:
             for entry in entries:
-                await self.add_job_for_cycle(
-                    entry["cycle_number"],
-                    entry["join_start"],
-                    entry["pairs_time"],
-                    entry["repeat_interval_days"],
-                )
+                if entry["status"] == "active":
+                    # Registration already open: restore only the pairing job,
+                    # keep the current window (no advance), never re-open start.
+                    await self.add_job_for_cycle(
+                        entry["cycle_number"],
+                        entry["join_start"],
+                        entry["pairs_time"],
+                        entry["repeat_interval_days"],
+                        add_start=False,
+                        advance=False,
+                    )
+                else:
+                    await self.add_job_for_cycle(
+                        entry["cycle_number"],
+                        entry["join_start"],
+                        entry["pairs_time"],
+                        entry["repeat_interval_days"],
+                    )
 
         # Always start the scheduler, even with zero jobs, so that later
         # /schedule calls can register jobs into a running scheduler.
