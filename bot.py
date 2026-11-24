@@ -413,12 +413,28 @@ async def cmd_delete_schedule(message: types.Message):
 
 @dp.message(Command("disable"), IsAllowedContext(), IsAdmin())
 async def cmd_disable(message: types.Message):
-    await message.answer("⏸ Бот временно остановлен.")
+    from scheduler import get_scheduler
+    sched = get_scheduler()
+    if not sched or not sched.scheduler or not sched.scheduler.running:
+        await message.answer("⚠️ Планировщик не запущен.")
+        return
+    count = await sched.pause()
+    await message.answer(
+        f"⏸ Бот на паузе: снято {count} срабатываний. "
+        "Расписание сохранено, срабатывания не выполнятся до /enable."
+    )
 
 
 @dp.message(Command("enable"), IsAllowedContext(), IsAdmin())
 async def cmd_enable(message: types.Message):
-    await message.answer("▶️ Бот возобновил работу.")
+    from scheduler import get_scheduler
+    sched = get_scheduler()
+    if not sched or not sched.scheduler or not sched.scheduler.running:
+        await message.answer("⚠️ Планировщик не запущен.")
+        return
+    await sched.resume()
+    active = len(sched.scheduler.get_jobs())
+    await message.answer(f"▶️ Бот снова работает. Активных задач: {active}.")
 
 
 # ===================== HISTORY COMMANDS =====================

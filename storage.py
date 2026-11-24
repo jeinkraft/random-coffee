@@ -75,6 +75,11 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_pair_lookup ON pair_history(user_a_id, user_b_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
             """)
 
             # Migrate old single-row schedule → first entry in schedule_entries
@@ -100,6 +105,26 @@ class Database:
             conn.close()
 
     # ---- SCHEDULE ENTRIES (multi-cycle support) ----
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        conn = self._get_connection()
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str):
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     def add_schedule_entry(self, cycle_number: int, join_start: str, pairs_time: str, repeat_interval_days: int = 7) -> bool:
         """Add a new schedule entry (next cycle)."""

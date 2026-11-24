@@ -386,6 +386,37 @@ class CycleScheduler:
 
         return True
 
+    async def pause(self) -> int:
+        """Disable the bot: remove every scheduled job but keep all DB rows.
+        Returns the number of jobs removed. State is persisted so a process or
+        container restart does not silently re-enable the bot."""
+        from storage import Database
+        db = Database()
+        jobs = list(self.scheduler.get_jobs()) if self.scheduler else []
+        count = 0
+        for job in jobs:
+            try:
+                self.scheduler.remove_job(job.id)
+                count += 1
+            except Exception:
+                pass
+        db.set_setting("bot_enabled", "false")
+        print(f"[SCHEDULER] Paused: removed {count} jobs, schedule rows kept in DB")
+        return count
+
+    async def resume(self) -> bool:
+        """Re-enable the bot: persist the flag and rebuild all jobs from the DB."""
+        from storage import Database
+        db = Database()
+        db.set_setting("bot_enabled", "true")
+        await self.resync_jobs()
+        return True
+
+    @staticmethod
+    def is_enabled() -> bool:
+        from storage import Database
+        return Database().get_setting("bot_enabled", "true").lower() != "false"
+
     async def remove_job_for_cycle(self, cycle_number: int):
         """Remove all jobs for a given cycle."""
         start_job_id = f"start_{cycle_number}"
@@ -463,7 +494,18 @@ class CycleScheduler:
 
     async def resync_jobs(self):
         """Sync all scheduled jobs with DB entries. Remove missing, add missing."""
+        from storage import Database
         db = Database()
+
+        if not self.is_enabled():
+            for job in list(self.scheduler.get_jobs()):
+                try:
+                    self.scheduler.remove_job(job.id)
+                except Exception:
+                    pass
+            print("[SCHEDULER] Paused: no jobs scheduled (use /enable to resume)")
+            return
+
         entries = db.get_all_entries()
         current_jobs = self.scheduler.get_jobs()
 
@@ -526,6 +568,10 @@ class CycleScheduler:
         from storage import Database
         db = Database()
         entries = db.get_incomplete_entries()
+        paused = not self.is_enabled()
+
+        if paused:
+            print("[SCHEDULER] Bot is paused (/disable): schedule loaded, no jobs scheduled. Use /enable to resume.")
 
         if not entries and not sched_cfg:
             print("[SCHEDULER] No schedule found in DB.")
@@ -547,30 +593,33 @@ class CycleScheduler:
                 "repeat_interval_days": repeat,
                 "status": "upcoming"
             }]
-            await self.add_job_for_cycle(
-                next_cnr, sched_cfg["join_start"], sched_cfg["pairs_time"], repeat
-            )
+            if not paused:
+                await self.add_job_for_cycle(
+                    next_cnr, sched_cfg["join_start"], sched_cfg["pairs_time"], repeat
+                )
             print(f"[SCHEDULER] Created entry #{next_cnr} from old schedule")
         else:
             for entry in entries:
                 if entry["status"] == "active":
                     # Registration already open: restore only the pairing job,
                     # keep the current window (no advance), never re-open start.
-                    await self.add_job_for_cycle(
-                        entry["cycle_number"],
-                        entry["join_start"],
-                        entry["pairs_time"],
-                        entry["repeat_interval_days"],
-                        add_start=False,
-                        advance=False,
-                    )
+                    if not paused:
+                        await self.add_job_for_cycle(
+                            entry["cycle_number"],
+                            entry["join_start"],
+                            entry["pairs_time"],
+                            entry["repeat_interval_days"],
+                            add_start=False,
+                            advance=False,
+                        )
                 else:
-                    await self.add_job_for_cycle(
-                        entry["cycle_number"],
-                        entry["join_start"],
-                        entry["pairs_time"],
-                        entry["repeat_interval_days"],
-                    )
+                    if not paused:
+                        await self.add_job_for_cycle(
+                            entry["cycle_number"],
+                            entry["join_start"],
+                            entry["pairs_time"],
+                            entry["repeat_interval_days"],
+                        )
 
         # Always start the scheduler, even with zero jobs, so that later
         # /schedule calls can register jobs into a running scheduler.
