@@ -306,14 +306,17 @@ async def handle_my_chat_member(update: types.ChatMemberUpdated, bot: Bot):
 # Один источник истины — переиспользуется в /start, /help, /config.
 ADMIN_HELP_BLOCK = (
     "Команды настройки (только в личке):\n"
-    "/list-schedule — список запланированных циклов\n"
+    "/list-schedule — будущие и текущие циклы\n"
+    "/completed — прошедшие циклы\n"
     "/schedule <дата регистрации> <дата пар> [повтор_дней]\n"
-    "  Пример: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
-    "  (повтор каждые 7 дней; 0 = однократно)\n"
+    "  Одинарный: /schedule 10.12.2026 14:00 15.12.2026 18:00\n"
+    "  С повтором каждые 7 дней: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
     "/update <N> <дата регистрации> <дата пар>\n"
     "  Пример: /update 3 10.01.2027 14:00 15.01.2027 18:00\n"
-    "/delete <N>\n"
+    "/delete <N> — удалить одиночный цикл\n"
     "  Пример: /delete 2\n"
+    "/stop <N> — остановить повторяющуюся серию\n"
+    "  Пример: /stop 5\n"
     "/disable — поставить бота на паузу\n"
     "/enable — снять с паузы\n"
     "Формат дат: ДД.ММ.ГГГГ ЧЧ:ММ"
@@ -368,7 +371,7 @@ async def cmd_help(message: types.Message, bot: Bot):
 # ===================== ADMIN COMMANDS =====================
 
 
-_CONFIG_COMMANDS = ("/config", "/list-schedule", "/schedule", "/update", "/delete", "/disable", "/enable")
+_CONFIG_COMMANDS = ("/config", "/list-schedule", "/completed", "/schedule", "/update", "/delete", "/stop", "/disable", "/enable")
 
 
 class IsGroupSettingsCommand(BaseFilter):
@@ -395,12 +398,13 @@ async def cmd_config(message: types.Message):
 
 @dp.message(Command("list-schedule"), IsAdminPrivate())
 async def cmd_list_schedule(message: types.Message):
+    """Будущие/текущие циклы (upcoming + active). Для прошедших — /completed."""
     from storage import Database
     db = Database()
-    entries = db.get_all_entries()
+    entries = db.get_future_entries()
 
     if not entries:
-        await message.answer("❌ Расписание пустое.")
+        await message.answer("❌ Будущих циклов нет. Для истории — /completed.")
         return
 
     lines = ["📅 Запланированные циклы:"]
@@ -408,14 +412,100 @@ async def cmd_list_schedule(message: types.Message):
         status_map = {
             "upcoming": "⏳",
             "active": "🟢",
-            "published": "✅",
-            "completed": "❌"
         }
         icon = status_map.get(entry["status"], "❓")
         rtext = f", повтор каждые {entry['repeat_interval_days']} дней" if entry["repeat_interval_days"] > 0 else ""
-        lines.append(f"{icon} #{entry['cycle_number']}: регистрация {entry['join_start']}, пары {entry['pairs_time']}{rtext}")
+        stopmark = ""
+        if entry["repeat_interval_days"] > 0:
+            stopped = not entry.get("series_enabled", 1)
+            stopmark = " [повтор выключен]" if stopped else f" (остановить: /stop {entry['cycle_number']})"
+        lines.append(
+            f"{icon} #{entry['cycle_number']}: регистрация {entry['join_start']}, пары {entry['pairs_time']}{rtext}{stopmark}"
+        )
 
     await message.answer("\n".join(lines))
+
+
+@dp.message(Command("completed"), IsAdminPrivate())
+async def cmd_completed(message: types.Message):
+    """Прошедшие циклы (опубликованные и завершённые), самые новые — первые."""
+    from storage import Database
+    db = Database()
+    entries = db.get_completed_entries()
+
+    if not entries:
+        await message.answer("❌ Прошедших циклов нет.")
+        return
+
+    status_map = {"published": "✅", "completed": "❌"}
+    lines = ["🗂  Прошедшие циклы:"]
+    for entry in entries:
+        icon = status_map.get(entry["status"], "❓")
+        lines.append(
+            f"{icon} #{entry['cycle_number']}: регистрация {entry['join_start']}, пары {entry['pairs_time']}"
+        )
+
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("stop"), IsAdminPrivate())
+async def cmd_stop(message: types.Message):
+    """Остановить серию повторяющихся циклов: больше авто-циклов не создастся.
+
+    /stop <N> — N номер цикла из повторяющейся серии. История состоявшихся
+    циклов и пары не удаляются. Уже запланированные будущие авто-циклы той же
+    серии снимаются.
+    """
+    from scheduler import get_scheduler
+    tokens = message.text.split()
+    if len(tokens) < 2:
+        await message.answer("Формат: /stop <N>\nПример: /stop 5")
+        return
+
+    try:
+        cycle_num = int(tokens[1])
+    except ValueError:
+        await message.answer("❌ N должно быть числом.")
+        return
+
+    db = Database()
+    entry = db.get_entry(cycle_num)
+    if not entry:
+        await message.answer(f"❌ Цикл #{cycle_num} не найден. Актуальные — /list-schedule")
+        return
+    if (entry.get("repeat_interval_days") or 0) <= 0 or not entry.get("series_id"):
+        await message.answer(
+            f"Цикл #{cycle_num} одиночный (без повтора). Для удаления — /delete {cycle_num}"
+        )
+        return
+
+    series_id = entry["series_id"]
+    sched = get_scheduler()
+
+    # 1) Выключаем серию, чтобы публикация не создала следующий цикл.
+    db.disable_series(series_id)
+
+    # 2) Снимаем уже запланированные будущие авто-циклы этой серии (upcoming),
+    #    и их строки. Активный и состоявшиеся циклы серии НЕ трогаем.
+    removed_nums = []
+    for e in db.get_series_entries(series_id):
+        if e["status"] == "upcoming":
+            db.remove_schedule_entry(e["cycle_number"])
+            if sched and sched.scheduler and sched.scheduler.running:
+                await sched.remove_job_for_cycle(e["cycle_number"])
+            removed_nums.append(e["cycle_number"])
+
+    if removed_nums:
+        await message.answer(
+            f"⏹️ Серия остановлена. Снято будущих циклов: {len(removed_nums)} "
+            f"(№{', #'.join(map(str, removed_nums))}). Текущий цикл #{cycle_num} "
+            f"доиграет как есть; новых авто-циклов не будет. История и пары сохранены."
+        )
+    else:
+        await message.answer(
+            f"⏹️ Серия остановлена: новых авто-циклов после #"
+            f"{cycle_num} не будет. История и пары сохранены."
+        )
 
 
 @dp.message(Command("schedule"), IsAdminPrivate())
@@ -427,15 +517,17 @@ async def cmd_add_schedule(message: types.Message):
     if len(tokens) < 5:
         await message.answer(
             "Формат: /schedule <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm> [повтор_дней]\n"
-            "Пример: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
-            "Для однократного цикла: /schedule 10.12.2026 14:00 15.12.2026 18:00 0"
+            "Один цикл (без повторов): /schedule 10.12.2026 14:00 15.12.2026 18:00\n"
+            "Повторяющийся: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
+            "  (повтор каждые 7 дней)"
         )
         return
 
     join_str = f"{tokens[1]} {tokens[2]}"
     pairs_str = f"{tokens[3]} {tokens[4]}"
+    # Без явного числа — одиночный цикл (без повторов).
     try:
-        repeat_days = int(tokens[5]) if len(tokens) > 5 else 7
+        repeat_days = int(tokens[5]) if len(tokens) > 5 else 0
     except ValueError:
         await message.answer("❌ Повтор должен быть целым числом дней.")
         return
@@ -452,6 +544,19 @@ async def cmd_add_schedule(message: types.Message):
         return
 
     db = Database()
+
+    # Проверка на пересечение с уже запланированным активным или будущим циклом.
+    clash = db.has_time_overlap(join_dt, pairs_dt)
+    if clash:
+        await message.answer(
+            f"❌ Это окно пересекается с циклом #{clash['cycle_number']} "
+            f"(регистрация {clash['join_start']}, пары {clash['pairs_time']}, "
+            f"статус {clash['status']}).\n"
+            f"Сначала измените его (/update {clash['cycle_number']} ...) или "
+            f"удалите (/delete {clash['cycle_number']})."
+        )
+        return
+
     cycle_num = db.next_cycle_number()
 
     success = db.add_schedule_entry(cycle_num, join_str, pairs_str, repeat_days)
@@ -464,12 +569,23 @@ async def cmd_add_schedule(message: types.Message):
     if sched and sched.scheduler and sched.scheduler.running:
         await sched.add_job_for_cycle(cycle_num, join_str, pairs_str, repeat_days)
 
-    rtext = f", повтор каждые {repeat_days} дней" if repeat_days > 0 else " (без повторов)"
-    await message.answer(
-        f"✅ Цикл #{cycle_num} добавлен:\n"
-        f"Регистрация: {join_str}\n"
-        f"Пары: {pairs_str}{rtext}"
-    )
+    if repeat_days > 0:
+        await message.answer(
+            f"✅ Цикл #{cycle_num} добавлен с повтором каждые {repeat_days} дн.:\n"
+            f"Регистрация: {join_str}\n"
+            f"Пары: {pairs_str}\n\n"
+            f"Это скользящая серия: после публикации пар бот сам создаст "
+            f"следующий цикл с тем же интервалом.\n\n"
+            f"⏹️ Чтобы остановить серию, введите: /stop {cycle_num}\n"
+            f"   (удалит только будущие авто-циклы, история и пары останутся)"
+        )
+    else:
+        await message.answer(
+            f"✅ Цикл #{cycle_num} добавлен (без повторов):\n"
+            f"Регистрация: {join_str}\n"
+            f"Пары: {pairs_str}\n\n"
+            f"Удалить: /delete {cycle_num}"
+        )
 
 
 @dp.message(Command("update"), IsAdminPrivate())
@@ -503,6 +619,16 @@ async def cmd_update_schedule(message: types.Message):
 
     if pairs_dt <= join_dt:
         await message.answer("❌ Время публикации пар должно быть позже времени открытия регистрации.")
+        return
+
+    db = Database()
+    clash = db.has_time_overlap(join_dt, pairs_dt, exclude_cycle_number=cycle_num)
+    if clash:
+        await message.answer(
+            f"❌ Новое окно пересекается с циклом #{clash['cycle_number']} "
+            f"(регистрация {clash['join_start']}, пары {clash['pairs_time']}, "
+            f"статус {clash['status']}). Выберите другое время."
+        )
         return
 
     changes = {"join_start": join_str}
@@ -549,6 +675,7 @@ async def cmd_delete_schedule(message: types.Message):
         return
 
     db = Database()
+    target = db.get_entry(cycle_num)
     removed = db.remove_schedule_entry(cycle_num)
     if not removed:
         existing = db.get_all_entries()
@@ -562,6 +689,7 @@ async def cmd_delete_schedule(message: types.Message):
         await sched.remove_job_for_cycle(cycle_num)
 
     # Закрываем цикл и убираем висящий опрос с кнопкой «Участвую!».
+    # История состоявшегося цикла (cycles/participants/pair_history) не трогается.
     cycle = db.get_cycle_with_message_id(cycle_num)
     if cycle:
         if cycle.get("start_message_id"):
@@ -574,7 +702,14 @@ async def cmd_delete_schedule(message: types.Message):
             db.set_start_message_id(cycle_num, None)
         db.set_cycle_status(cycle_num, "completed")
 
-    await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания, опрос закрыт.")
+    series_note = ""
+    if target and target.get("series_id") and (target.get("repeat_interval_days") or 0) > 0:
+        series_note = (
+            "\nЭто цикл повторяющейся серии — остальные её циклы продолжают "
+            f"планироваться. Чтобы остановить всю серию: /stop {cycle_num}"
+        )
+
+    await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания, опрос закрыт.{series_note}")
 
 
 

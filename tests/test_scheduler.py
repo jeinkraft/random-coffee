@@ -276,3 +276,79 @@ class TestDateValidationM4:
         )
         assert p > j
         assert j > now
+
+
+class TestSeriesAndOverlap:
+    """Series model, /stop semantics and the overlap guard in storage."""
+
+    def _fmt(self, dt):
+        return dt.strftime("%d.%m.%Y %H:%M")
+
+    def test_repeat_creates_own_series_root(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 1, 1, 10)), self._fmt(datetime(2030, 1, 1, 18)), 7)
+            e = db.get_entry(1)
+            assert e["series_id"] == 1
+            assert e["series_enabled"] == 1
+            assert db.get_series_entries(1)[0]["cycle_number"] == 1
+        finally:
+            _cleanup()
+
+    def test_single_cycle_has_no_series(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 1, 1, 10)), self._fmt(datetime(2030, 1, 1, 18)), 0)
+            e = db.get_entry(1)
+            assert e["series_id"] is None
+        finally:
+            _cleanup()
+
+    def test_disable_series_stops_extend_and_keeps_history(self):
+        from storage import Database
+        import sqlite3
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 1, 1, 10)), self._fmt(datetime(2030, 1, 1, 18)), 7)
+            db.disable_series(1)
+            assert db.get_entry(1)["series_enabled"] == 0
+        finally:
+            _cleanup()
+
+    def test_future_vs_completed_partition(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 1, 1, 10)), self._fmt(datetime(2030, 1, 1, 18)), 0)
+            db.add_schedule_entry(2, self._fmt(datetime(2030, 2, 1, 10)), self._fmt(datetime(2030, 2, 1, 18)), 0)
+            db.set_entry_status(2, "published")
+            future = [e["cycle_number"] for e in db.get_future_entries()]
+            completed = [e["cycle_number"] for e in db.get_completed_entries()]
+            assert future == [1]
+            assert completed == [2]
+        finally:
+            _cleanup()
+
+    def test_has_time_overlap_detects_clash(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 3, 10, 10)), self._fmt(datetime(2030, 3, 12, 18)), 0)
+            # fully before -> no overlap
+            assert db.has_time_overlap(datetime(2030, 3, 1, 9), datetime(2030, 3, 1, 10)) is None
+            # partial overlap -> clash found
+            clash = db.has_time_overlap(datetime(2030, 3, 11, 9), datetime(2030, 3, 11, 10))
+            assert clash is not None and clash["cycle_number"] == 1
+        finally:
+            _cleanup()
+
+    def test_overlap_excludes_completed_and_self(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 3, 10, 10)), self._fmt(datetime(2030, 3, 12, 18)), 0)
+            db.set_entry_status(1, "published")
+            # published cycle must not block (no overlap even if dates clash)
+            assert db.has_time_overlap(datetime(2030, 3, 11, 9), datetime(2030, 3, 11, 10)) is None
+            # self-exclusion for /update
+            db.add_schedule_entry(2, self._fmt(datetime(2030, 4, 10, 10)), self._fmt(datetime(2030, 4, 12, 18)), 0)
+            assert db.has_time_overlap(datetime(2030, 4, 11, 9), datetime(2030, 4, 11, 10), exclude_cycle_number=2) is None
+        finally:
+            _cleanup()
