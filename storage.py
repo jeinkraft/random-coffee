@@ -486,6 +486,24 @@ class Database:
 
     # ---- USER HISTORY ----
 
+    def get_participant_id_by_username(self, username: str) -> int | None:
+        """Resolve a stored @username to its telegram_user_id (for admin lookup).
+        Returns the id with the most recent participation if several match."""
+        name = (username or "").strip().lstrip("@").lower()
+        if not name:
+            return None
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                """SELECT telegram_user_id FROM cycle_participants
+                   WHERE lower(username) = ? OR lower(username) = ?
+                   ORDER BY joined_at DESC LIMIT 1""",
+                (name, f"@{name}"),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+
     def get_user_participation_history(self, telegram_user_id: int) -> list[dict]:
         conn = self._get_connection()
         try:

@@ -28,24 +28,78 @@ async def _get_admin_ids(bot: Bot) -> set[int]:
     raise last_exc
 
 
-class IsAllowedContext(BaseFilter):
-    """Пропускает сообщения из разрешённого чата CHAT_ID от любого пользователя,
-    и личные сообщения только от админов этого чата."""
-    async def __call__(self, message: types.Message, bot: Bot) -> bool:
-        if message.chat.id == CHAT_ID:
-            return True
-        if message.chat.type == "private":
-            try:
-                admin_ids = await _get_admin_ids(bot)
-                ok = message.from_user.id in admin_ids
-                if not ok:
-                    print(f"[IsAllowedContext] DENY private user={message.from_user.id} not in {len(admin_ids)} admins")
-                return ok
-            except Exception as e:
-                print(f"[IsAllowedContext] ERROR get_chat_administrators: {e}")
+# Существующий интро-текст бота (сохраняем дословно, не переписываем).
+CLUB_INTRO = (
+    "👋 Привет!\n\n"
+    "Я — бот Random Coffee клуба Tech Analyst.\n"
+    "Работаю только в рамках закрытого чата клуба.\n"
+    "Для взаимодействия необходимо состоять в нашем закрытом чаптере.\n\n"
+    "Подробнее о клубе: https://tech-analyst.ai"
+)
+
+
+async def _is_club_member(bot: Bot, user_id: int) -> bool:
+    """True if user is creator/administrator/member of the closed chat, or is
+    explicitly listed in BOT_ALLOWED_USERS. Fail-closed on repeated API errors."""
+    if user_id in ALLOWED_USER_IDS:
+        return True
+    import asyncio
+    for attempt in range(3):
+        try:
+            member = await bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
+            return member.status in ("creator", "administrator", "member")
+        except Exception as e:
+            if attempt == 2:
+                print(f"[membership] ERROR get_chat_member user={user_id}: {e}")
                 return False
-        print(f"[IsAllowedContext] DENY chat={message.chat.id} type={message.chat.type} not CHAT_ID and not private")
+            await asyncio.sleep(0.5 * (attempt + 1))
+    return False
+
+
+async def _is_admin(bot: Bot, user_id: int) -> bool:
+    if ALLOWED_USER_IDS:
+        return user_id in ALLOWED_USER_IDS
+    try:
+        return user_id in await _get_admin_ids(bot)
+    except Exception as e:
+        print(f"[membership] ERROR _is_admin user={user_id}: {e}")
         return False
+
+
+class IsPrivate(BaseFilter):
+    """Только личная переписка с ботом."""
+    async def __call__(self, message: types.Message) -> bool:
+        return message.chat.type == "private"
+
+
+@dp.message.outer_middleware()
+async def membership_guard(handler, event, data):
+    """First gateway: anyone outside the club chat must be a club member
+    (creator/admin/member) to interact. Non-members get only the closed-club
+    intro and nothing else. Messages posted inside the club chat are by
+    definition from members, so they pass through."""
+    message = event
+    if not isinstance(message, types.Message):
+        return await handler(event, data)
+
+    # Inside the closed club chat -> already a member.
+    if message.chat.id == CHAT_ID:
+        return await handler(event, data)
+
+    user_id = message.from_user.id if message.from_user else None
+    if user_id is None:
+        return await handler(event, data)
+
+    bot = data.get("bot") or _bot
+    if bot is not None and await _is_club_member(bot, user_id):
+        return await handler(event, data)
+
+    # Not a member and not in the club chat -> closed-club intro, stop.
+    try:
+        await message.answer(CLUB_INTRO)
+    except Exception as e:
+        print(f"[membership] failed to send intro: {e}")
+    return True  # stop propagation
 
 
 class IsAdmin(BaseFilter):
@@ -248,27 +302,50 @@ async def handle_my_chat_member(update: types.ChatMemberUpdated, bot: Bot):
 # ===================== PRIVATE MESSAGE HANDLERS =====================
 
 
-@dp.message(Command("start"), IsAllowedContext())
-async def cmd_start(message: types.Message):
-    await message.answer(
-        "👋 Привет!\n\n"
-        "Я — бот Random Coffee клуба Tech Analyst.\n"
-        "Работаю только в рамках закрытого чата клуба.\n"
-        "Для взаимодействия необходимо состоять в нашем закрытом чаптере.\n\n"
-        "Подробнее о клубе: https://tech-analyst.ai"
-    )
+@dp.message(Command("start"), IsPrivate())
+async def cmd_start(message: types.Message, bot: Bot):
+    is_admin = await _is_admin(bot, message.from_user.id)
+    if is_admin:
+        await message.answer(
+            "👋 Привет, администратор!\n\n"
+            "Я — бот Random Coffee клуба Tech Analyst.\n\n"
+            "Команды участника:\n"
+            "/my-history — ваша история участия\n"
+            "/history <@username> — история конкретного участника\n\n"
+            "Настройка бота (только в личке):\n"
+            "/config — управление расписанием\n"
+            "/schedule, /update, /delete, /list-schedule\n"
+            "/disable, /enable — пауза и возобновление"
+        )
+    else:
+        await message.answer(
+            "👋 Привет!\n\n"
+            "Я — бот Random Coffee клуба Tech Analyst.\n"
+            "Настраивать бота могут только администраторы.\n"
+            "Могу показать историю вашего участия в Random Coffee — "
+            "введите команду /my-history."
+        )
 
 
-@dp.message(Command("help"), IsAllowedContext())
-async def cmd_help(message: types.Message):
-    text = (
-        "🎲 *Random Coffee — случайные пары раз в неделю*\n\n"
-        "Когда начинается цикл — я опубликую опрос «Участвовать?». "
-        "Нажми кнопку и случайным образом получишь пару с @username.\n\n"
-        "/history  — история циклов\n"
-        "/my-history  — моя история участия"
+@dp.message(Command("help"), IsPrivate())
+async def cmd_help(message: types.Message, bot: Bot):
+    is_admin = await _is_admin(bot, message.from_user.id)
+    base = (
+        "🎲 *Random Coffee — случайные пары*\n\n"
+        "Когда начинается цикл — я опубликую в чате клуба опрос «Участвовать?». "
+        "Нажми кнопку и получишь случайную пару.\n\n"
     )
-    await message.answer(text, parse_mode="Markdown")
+    if is_admin:
+        base += (
+            "/my-history — ваша история участия\n"
+            "/history <@username> — история участника\n"
+            "/config — управление расписанием\n"
+            "/schedule, /update, /delete, /list-schedule — расписание\n"
+            "/disable, /enable — пауза бота"
+        )
+    else:
+        base += "/my-history — ваша история участия"
+    await message.answer(base, parse_mode="Markdown")
 
 
 # ===================== ADMIN COMMANDS =====================
@@ -521,47 +598,50 @@ async def cmd_enable(message: types.Message):
 # ===================== HISTORY COMMANDS =====================
 
 
-@dp.message(Command("history"), IsAllowedContext())
+@dp.message(Command("history"), IsAdminPrivate())
 async def cmd_history(message: types.Message):
-    """Показываем последние циклы так же, как /list-schedule: дата берётся из
-    расписания (а не из времени вставки строки cycles), статусы — те же."""
+    """Админ в личке: история конкретного участника.
+
+    /history @username (или username) — история участия этого человека.
+    """
     from storage import Database
-    db = Database()
-    entries = sorted(
-        db.get_all_entries(),
-        key=lambda e: e["cycle_number"],
-        reverse=True,
-    )[:5]
-
-    status_map = {
-        "upcoming": "⏳",
-        "active": "🟢",
-        "published": "✅",
-        "completed": "❌",
-    }
-
-    history = []
-    for entry in entries:
-        icon = status_map.get(entry["status"], "❓")
-        rtext = f", повтор каждые {entry['repeat_interval_days']} дн." if entry["repeat_interval_days"] > 0 else ""
-        history.append(
-            f"{icon} #{entry['cycle_number']} • регистрация {entry['join_start']} • пары {entry['pairs_time']} {rtext}"
+    tokens = message.text.split()
+    if len(tokens) < 2:
+        await message.answer(
+            "Формат: /history <@username>\nПример: /history @ivan"
         )
+        return
 
+    username = tokens[1]
+    db = Database()
+    user_id = db.get_participant_id_by_username(username)
+    if user_id is None:
+        await message.answer(
+            f"🔍 Участник {username} не найден среди записывавшихся. "
+            "Проверьте @username."
+        )
+        return
+
+    history = db.get_user_participation_history(user_id)
     if history:
-        await message.answer("📜 Последние циклы:\n" + "\n".join(history))
+        parts = [
+            f"# {h['cycle_number']} • {h['started_at']} • {h['status']}"
+            for h in history[:10]
+        ]
+        await message.answer(f"📋 История {username}:\n" + "\n".join(parts))
     else:
-        await message.answer("История пуста.")
+        await message.answer(f"Участник {username} пока не участвовал в циклах.")
 
 
-@dp.message(Command("my-history"), IsAllowedContext())
+@dp.message(Command("my-history"), IsPrivate())
 async def cmd_my_history(message: types.Message):
+    """Личная история участия для любого верифицированного участника (личка)."""
     db = Database()
     history = db.get_user_participation_history(message.from_user.id)
 
     if history:
         parts = []
-        for h in history[:5]:
+        for h in history[:10]:
             parts.append(f"# {h['cycle_number']} • {h['started_at']} • {h['status']}")
         await message.answer("📋 Ваша история:\n" + "\n".join(parts))
     else:
