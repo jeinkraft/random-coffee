@@ -181,6 +181,15 @@ async def cb_subscription(callback: CallbackQuery):
     try:
         db = Database()
 
+        # The 'join' button only records a member when pressed inside the club
+        # chat itself. A forwarded copy of the poll (or any other chat) must not
+        # subscribe the presser and expose their @username in the club post.
+        source_chat = callback.message.chat.id if callback.message else None
+        if source_chat != CHAT_ID:
+            print(f"[CALLBACK] DENY join_{cycle_number}: pressed in chat {source_chat}, not CHAT_ID {CHAT_ID}")
+            await callback.answer("Кнопка работает только в чате клуба.", show_alert=True)
+            return
+
         # Проверить что такой цикл существует
         cycle_row = db._get_cycle_by_number(cycle_number)
         if not cycle_row:
