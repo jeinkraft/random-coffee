@@ -484,6 +484,22 @@ class Database:
             return None
         return dict(row)
 
+    def get_orphaned_start_messages(self) -> list[dict]:
+        """Cycles already completed/published but still holding a
+        start_message_id — their poll was left in the chat (e.g. the <2
+        participants early-return before the fix). Used to sweep at startup."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, start_message_id FROM cycles "
+                "WHERE start_message_id IS NOT NULL AND status IN ('completed','published') "
+                "ORDER BY cycle_number DESC"
+            )
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
+        return [{"cycle_number": r[0], "start_message_id": r[1]} for r in rows]
+
     def get_open_start_messages(self, exclude_cycle_number: int) -> list[dict]:
         """Возвращает незавершённые циклы с опубликованным сообщением-опросом
         (start_message_id), кроме исключаемого цикла. Нужен, чтобы перед стартом

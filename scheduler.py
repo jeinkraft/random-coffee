@@ -190,6 +190,18 @@ class CycleScheduler:
                 print(f"[SCHEDULER] Error notifying empty cycle #{cycle_number}: {e}")
             db.set_entry_status(cycle_number, "completed")
             db.set_cycle_status(cycle_number, "completed")
+            # Remove the stale join poll too — otherwise its button lingers and
+            # a later press wrongly answers "Цикл уже завершён".
+            own = db.get_cycle_with_message_id(cycle_number)
+            if own and own.get("start_message_id"):
+                try:
+                    await get_bot_instance().delete_message(
+                        chat_id=CHAT_ID, message_id=own["start_message_id"]
+                    )
+                    print(f"[SCHEDULER] Removed join poll (cycle #{cycle_number}, <2 path)")
+                except Exception as e:
+                    print(f"[SCHEDULER] Failed to remove join poll msg {own['start_message_id']}: {e}")
+                db.set_start_message_id(cycle_number, None)
             db.cleanup_old_pairs()
             return
 
@@ -661,6 +673,28 @@ class CycleScheduler:
         self.scheduler.start()
         jobs = [j.id for j in self.scheduler.get_jobs()]
         print(f"[SCHEDULER] Started with {len(entries) if entries else 0} entries, {len(jobs)} jobs: {jobs}")
+
+        await self._sweep_orphan_polls()
+
+    async def _sweep_orphan_polls(self):
+        """Delete join polls left in the chat by cycles that already
+        completed/published but still hold a start_message_id (legacy bug or a
+        crash mid-publish). Otherwise pressing their stale button wrongly
+        answers 'Цикл уже завершён'."""
+        from storage import Database
+        db = Database()
+        try:
+            from bot import CHAT_ID, get_bot_instance
+            bot = get_bot_instance()
+        except Exception:
+            return
+        for orphan in db.get_orphaned_start_messages():
+            try:
+                await bot.delete_message(chat_id=CHAT_ID, message_id=orphan["start_message_id"])
+                print(f"[SCHEDULER] Swept orphan join poll cycle #{orphan['cycle_number']}")
+            except Exception as e:
+                print(f"[SCHEDULER] Could not sweep orphan poll cycle #{orphan['cycle_number']}: {e}")
+            db.set_start_message_id(orphan["cycle_number"], None)
 
     def _on_job_missed(self, event):
         """A trigger's window elapsed without firing — never silent."""
