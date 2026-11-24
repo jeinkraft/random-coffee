@@ -175,7 +175,12 @@ class CycleScheduler:
         if len(participants) < 2:
             if participants:
                 username = participants[0]["username"] or ""
-                user_tag = username if username.startswith("@") else f"@{username}"
+                if username.startswith("@"):
+                    user_tag = username
+                elif username:
+                    user_tag = f"@{username}"
+                else:
+                    user_tag = f"User {participants[0]['telegram_user_id']}"
                 text = f"{user_tag} нет пары. Напишите этому участнику, если хотите поучаствовать."
             else:
                 text = "К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"

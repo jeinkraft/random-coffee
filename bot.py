@@ -214,7 +214,10 @@ async def cb_subscription(callback: CallbackQuery):
 
         success = db.add_participant(cycle_number, from_user_id, username)
         if success:
-            await callback.answer(f"{username}, вы записаны на этот цикл! 🎲", show_alert=True)
+            display = username or (callback.from_user.first_name or "")
+            label = display if display.startswith("@") else (f"@{display}" if display else "")
+            toast = f"{label}, вы записаны на этот цикл! 🎲" if label else "Вы записаны на этот цикл! 🎲"
+            await callback.answer(toast, show_alert=True)
         else:
             await callback.answer("Ошибка при записи. Попробуйте позже.", show_alert=True)
     except Exception as e:
