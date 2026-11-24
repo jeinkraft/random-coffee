@@ -1,9 +1,14 @@
+import random
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from datetime import datetime, timedelta
 
 
 _active_scheduler = None
+
+# Guard against pathological backtracking on adversarial forbidden sets.
+_MATCH_BACKTRACK_BUDGET = 200000
 
 
 def get_scheduler():
@@ -20,6 +25,68 @@ def _parse_dt(s: str) -> datetime:
         except ValueError:
             continue
     raise ValueError(f"Unsupported datetime format: {s!r}")
+
+
+def _perfect_matching(ids, forbidden):
+    """Return a list of (a, b) id-pairs covering every id exactly once,
+    avoiding any pair present in `forbidden`. Returns None if impossible.
+
+    Backtracking search with a randomized order for fairness. Every input id
+    is guaranteed to appear in exactly one pair on success; nothing is dropped.
+    """
+    ids = list(ids)
+    random.shuffle(ids)
+    result = []
+    budget = [_MATCH_BACKTRACK_BUDGET]
+
+    def backtrack(remaining):
+        if budget[0] <= 0:
+            return False
+        budget[0] -= 1
+        if not remaining:
+            return True
+        a = remaining[0]
+        for i in range(1, len(remaining)):
+            b = remaining[i]
+            if (min(a, b), max(a, b)) in forbidden:
+                continue
+            new_remaining = remaining[1:i] + remaining[i + 1:]
+            result.append((a, b))
+            if backtrack(new_remaining):
+                return True
+            result.pop()
+        return False
+
+    if backtrack(ids):
+        return result
+    return None
+
+
+def _build_pairs(ids, forbidden):
+    """Return (pairs, solo) using ids, or None when no valid full matching
+    exists (so the caller can announce that pairs cannot be formed).
+
+    - Even count: every id lands in exactly one pair, no solo.
+    - Odd count: one id becomes the solo, the rest are fully paired.
+    - No id is ever lost; if no forbidden-free matching is possible, the
+      function returns None instead of silently dropping people.
+    """
+    forbidden = set(forbidden)
+    n = len(ids)
+    if n % 2 == 0:
+        matched = _perfect_matching(ids, forbidden)
+        if matched is None:
+            return None
+        return matched, None
+
+    solo_candidates = list(ids)
+    random.shuffle(solo_candidates)
+    for solo in solo_candidates:
+        rest = [x for x in ids if x != solo]
+        matched = _perfect_matching(rest, forbidden)
+        if matched is not None:
+            return matched, solo
+    return None
 
 
 class CycleScheduler:
@@ -71,7 +138,6 @@ class CycleScheduler:
     async def execute_pairing(self, cycle_number: int):
         from bot import CHAT_ID, get_bot_instance
         from storage import Database
-        import random
 
         db = Database()
         participants = db.get_participants(cycle_number)
@@ -97,43 +163,43 @@ class CycleScheduler:
 
         existing_pairs = db.get_existing_pairs_last_year()
 
-        user_list = [(p["telegram_user_id"], p["username"]) for p in participants]
-        shuffled = list(user_list)
-        random.shuffle(shuffled)
+        id_to_user = {p["telegram_user_id"]: p["username"] for p in participants}
+        ids = list(id_to_user.keys())
 
-        pairs = []
-        solo = None
-        i = 0
-        while i < len(shuffled) - 1:
-            a, b = shuffled[i], shuffled[i + 1]
-            pair_key = (min(a[0], b[0]), max(a[0], b[0]))
-            if pair_key not in existing_pairs:
-                pairs.append((a, b))
-                i += 2
-            else:
-                i += 1
-        if i < len(shuffled):
-            solo = shuffled[i]
+        result = _build_pairs(ids, existing_pairs)
 
-        if not pairs and solo is None:
-            random.shuffle(user_list)
-            for j in range(0, len(user_list) - 1, 2):
-                pairs.append((user_list[j], user_list[j + 1]))
-                if j + 2 >= len(user_list):
-                    solo = user_list[j + 1]
+        if result is None:
+            print(f"[SCHEDULER] Cycle #{cycle_number}: no forbidden-free matching possible; falling back to random pairs")
+            shuffled = list(ids)
+            random.shuffle(shuffled)
+            pairs = []
+            solo = None
+            for j in range(0, len(shuffled) - 1, 2):
+                pairs.append((shuffled[j], shuffled[j + 1]))
+            if len(shuffled) % 2 == 1:
+                solo = shuffled[-1]
+            note = "\n\n⚠️ Все допустимые пары уже встречались — пришлось повторить пару, несмотря на запрет."
+        else:
+            pair_ids, solo_id = result
+            pairs = pair_ids
+            solo = solo_id
+            note = ""
 
-        lines = [f"🎲 *Random Coffee #{cycle_number} — пары готовы!*" , ""]
+        def _label(uid):
+            username = id_to_user.get(uid) or ""
+            return username if username.startswith("@") else (f"@{username}" if username else f"User {uid}")
+
+        lines = [f"🎲 *Random Coffee #{cycle_number} — пары готовы!*", ""]
 
         for idx, (a, b) in enumerate(pairs):
-            name_a = f"@{a[1]}" if a[1] else f"User {a[0]}"
-            name_b = f"@{b[1]}" if b[1] else f"User {b[0]}"
-            lines.append(f"Пара {idx+1}: {name_a} и {name_b}")
-            db.add_pair(cycle_number, a[0], b[0])
+            lines.append(f"Пара {idx+1}: {_label(a)} и {_label(b)}")
 
-        if solo:
-            name_solo = f"@{solo[1]}" if solo[1] else f"User {solo[0]}"
+        if solo is not None:
             lines.append("")
-            lines.append(f"{name_solo} нет пары. Напишите этому участнику, если хотите поучаствовать.")
+            lines.append(f"{_label(solo)} нет пары. Напишите этому участнику, если хотите поучаствовать.")
+
+        if note:
+            lines.append(note)
 
         message_text = "\n".join(lines)
 
@@ -151,8 +217,11 @@ class CycleScheduler:
         if not sent:
             print(f"[SCHEDULER] FAILED to publish pairs for cycle #{cycle_number}; text was:\n{message_text}")
 
-        db.set_cycle_status(cycle_number, "published")
-        db.set_entry_status(cycle_number, "published")
+        if sent:
+            for (a, b) in pairs:
+                db.add_pair(cycle_number, a, b)
+            db.set_cycle_status(cycle_number, "published")
+            db.set_entry_status(cycle_number, "published")
 
         # Remove the now-stale "join" poll for this finished cycle.
         own = db.get_cycle_with_message_id(cycle_number)

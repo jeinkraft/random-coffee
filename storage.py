@@ -433,7 +433,7 @@ class Database:
                    WHERE created_at >= datetime('now', '-1 year')
                    GROUP BY MIN(user_a_id, user_b_id), MAX(user_a_id, user_b_id)"""
             )
-            return cursor.fetchall()
+            return [(int(row[0]), int(row[1])) for row in cursor.fetchall()]
         finally:
             conn.close()
 
