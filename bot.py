@@ -302,6 +302,24 @@ async def handle_my_chat_member(update: types.ChatMemberUpdated, bot: Bot):
 # ===================== PRIVATE MESSAGE HANDLERS =====================
 
 
+# Канонический блок подсказки по админ-командам с валидными примерами ввода.
+# Один источник истины — переиспользуется в /start, /help, /config.
+ADMIN_HELP_BLOCK = (
+    "Команды настройки (только в личке):\n"
+    "/list-schedule — список запланированных циклов\n"
+    "/schedule <дата регистрации> <дата пар> [повтор_дней]\n"
+    "  Пример: /schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
+    "  (повтор каждые 7 дней; 0 = однократно)\n"
+    "/update <N> <дата регистрации> <дата пар>\n"
+    "  Пример: /update 3 10.01.2027 14:00 15.01.2027 18:00\n"
+    "/delete <N>\n"
+    "  Пример: /delete 2\n"
+    "/disable — поставить бота на паузу\n"
+    "/enable — снять с паузы\n"
+    "Формат дат: ДД.ММ.ГГГГ ЧЧ:ММ"
+)
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, bot: Bot):
     is_admin = message.chat.type == "private" and await _is_admin(bot, message.from_user.id)
@@ -311,11 +329,9 @@ async def cmd_start(message: types.Message, bot: Bot):
             "Я — бот Random Coffee клуба Tech Analyst.\n\n"
             "Команды участника:\n"
             "/my-history — ваша история участия\n"
-            "/history <@username> — история конкретного участника\n\n"
-            "Настройка бота (только в личке):\n"
-            "/config — управление расписанием\n"
-            "/schedule, /update, /delete, /list-schedule\n"
-            "/disable, /enable — пауза и возобновление"
+            "/history <@username>\n"
+            "  Пример: /history @ivan\n\n"
+            + ADMIN_HELP_BLOCK
         )
     else:
         await message.answer(
@@ -333,21 +349,20 @@ async def cmd_start(message: types.Message, bot: Bot):
 async def cmd_help(message: types.Message, bot: Bot):
     is_admin = message.chat.type == "private" and await _is_admin(bot, message.from_user.id)
     base = (
-        "🎲 *Random Coffee — случайные пары*\n\n"
+        "🎲 Random Coffee — случайные пары\n\n"
         "Когда начинается цикл — я опубликую в чате клуба опрос «Участвовать?». "
         "Нажми кнопку и получишь случайную пару.\n\n"
     )
     if is_admin:
         base += (
             "/my-history — ваша история участия\n"
-            "/history <@username> — история участника\n"
-            "/config — управление расписанием\n"
-            "/schedule, /update, /delete, /list-schedule — расписание\n"
-            "/disable, /enable — пауза бота"
+            "/history <@username>\n"
+            "  Пример: /history @ivan\n\n"
+            + ADMIN_HELP_BLOCK
         )
     else:
         base += "Напишите мне в личку команду /my-history — покажу вашу историю участия."
-    await message.answer(base, parse_mode="Markdown")
+    await message.answer(base)
 
 
 # ===================== ADMIN COMMANDS =====================
@@ -371,15 +386,7 @@ async def cmd_settings_in_group(message: types.Message):
 @dp.message(Command("config"), IsAdminPrivate())
 async def cmd_config(message: types.Message):
     await message.answer(
-        "📅 Управление расписанием:\n\n"
-        "/schedule <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm> [повтор_дней]\n  — добавить цикл в расписание (по умолчанию повтор каждые 7 дней)\n\n"
-        "/update <N> <DD.MM.YYYY HH:mm> <DD.MM.YYYY HH:mm>\n  — изменить N-й цикл\n\n"
-        "/delete <N>\n  — удалить N-й цикл из расписания\n\n"
-        "/list-schedule\n  — показать все запланированные циклы\n\n"
-        "Примеры:\n"
-        "/schedule 10.12.2026 14:00 15.12.2026 18:00 7\n"
-        "/update 3 10.01.2027 14:00 15.01.2027 18:00\n"
-        "/delete 2"
+        "📅 Управление расписанием:\n\n" + ADMIN_HELP_BLOCK
     )
 
 
