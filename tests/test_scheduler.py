@@ -352,3 +352,26 @@ class TestSeriesAndOverlap:
             assert db.has_time_overlap(datetime(2030, 4, 11, 9), datetime(2030, 4, 11, 10), exclude_cycle_number=2) is None
         finally:
             _cleanup()
+
+    def test_halt_series_removes_upcoming_keeps_rest(self):
+        from bot import _halt_series
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, self._fmt(datetime(2030, 1, 1, 10)), self._fmt(datetime(2030, 1, 1, 18)), 7)
+            db.add_schedule_entry(2, self._fmt(datetime(2030, 1, 8, 10)), self._fmt(datetime(2030, 1, 8, 18)), 7, series_id=1)
+            db.add_schedule_entry(3, self._fmt(datetime(2030, 1, 15, 10)), self._fmt(datetime(2030, 1, 15, 18)), 7, series_id=1)
+            db.set_entry_status(1, "active")
+            db.set_entry_status(2, "upcoming")
+            db.set_entry_status(3, "upcoming")
+
+            class _Sched:
+                scheduler = None
+            removed = asyncio.run(_halt_series(db, _Sched(), 1))
+
+            assert removed == [2, 3]
+            assert db.get_entry(1) is not None and db.get_entry(1)["status"] == "active"
+            assert db.get_entry(2) is None
+            assert db.get_entry(3) is None
+            assert db.get_entry(1)["series_enabled"] == 0
+        finally:
+            _cleanup()

@@ -448,6 +448,21 @@ async def cmd_completed(message: types.Message):
     await message.answer("\n".join(lines))
 
 
+async def _halt_series(db: Database, sched, series_id: int) -> list[int]:
+    """Disable a repeating series and remove its already-scheduled future
+    (upcoming) cycles and jobs. Active and completed cycles of the series are
+    left untouched. Returns the cycle numbers that were removed."""
+    db.disable_series(series_id)
+    removed_nums = []
+    for e in db.get_series_entries(series_id):
+        if e["status"] == "upcoming":
+            db.remove_schedule_entry(e["cycle_number"])
+            if sched and sched.scheduler and sched.scheduler.running:
+                await sched.remove_job_for_cycle(e["cycle_number"])
+            removed_nums.append(e["cycle_number"])
+    return removed_nums
+
+
 @dp.message(Command("stop"), IsAdminPrivate())
 async def cmd_stop(message: types.Message):
     """Остановить серию повторяющихся циклов: больше авто-циклов не создастся.
@@ -482,18 +497,9 @@ async def cmd_stop(message: types.Message):
     series_id = entry["series_id"]
     sched = get_scheduler()
 
-    # 1) Выключаем серию, чтобы публикация не создала следующий цикл.
-    db.disable_series(series_id)
-
-    # 2) Снимаем уже запланированные будущие авто-циклы этой серии (upcoming),
-    #    и их строки. Активный и состоявшиеся циклы серии НЕ трогаем.
-    removed_nums = []
-    for e in db.get_series_entries(series_id):
-        if e["status"] == "upcoming":
-            db.remove_schedule_entry(e["cycle_number"])
-            if sched and sched.scheduler and sched.scheduler.running:
-                await sched.remove_job_for_cycle(e["cycle_number"])
-            removed_nums.append(e["cycle_number"])
+    # Выключаем серию и снимаем уже запланированные будущие авто-циклы
+    # (upcoming). Активный и состоявшиеся циклы серии НЕ трогаем.
+    removed_nums = await _halt_series(db, sched, series_id)
 
     if removed_nums:
         await message.answer(
@@ -704,10 +710,21 @@ async def cmd_delete_schedule(message: types.Message):
 
     series_note = ""
     if target and target.get("series_id") and (target.get("repeat_interval_days") or 0) > 0:
-        series_note = (
-            "\nЭто цикл повторяющейся серии — остальные её циклы продолжают "
-            f"планироваться. Чтобы остановить всю серию: /stop {cycle_num}"
-        )
+        # Удаляя цикл из повторяющейся серии, останавливаем всю серию:
+        # дырка в ряду циклов + продолжающиеся авто-циклы — почти всегда не то,
+        # чего хотел админ. Активные/состоявшиеся циклы серии не трогаются.
+        removed_nums = await _halt_series(db, sched, target["series_id"])
+        if removed_nums:
+            series_note = (
+                "\nЭто цикл повторяющейся серии — серия остановлена, снято "
+                f"будущих циклов: {len(removed_nums)} (№{', #'.join(map(str, removed_nums))}). "
+                "Состоявшиеся циклы и пары сохранены."
+            )
+        else:
+            series_note = (
+                "\nЭто цикл повторяющейся серии — серия остановлена, новых "
+                "авто-циклов не будет. Состоявшиеся циклы и пары сохранены."
+            )
 
     await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания, опрос закрыт.{series_note}")
 
