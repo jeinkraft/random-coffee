@@ -362,23 +362,33 @@ class CycleScheduler:
         start_job_id = f"start_{cycle_number}"
         pair_job_id = f"pairing_{cycle_number}"
 
-        try:
-            self.scheduler.reschedule_job(
-                start_job_id, run_time=join_dt
-            )
-            print(f"[SCHEDULER] Updated start time for cycle #{cycle_number} to {join_dt}")
-        except Exception as e:
-            print(f"[SCHEDULER] Failed to reschedule start job: {e}")
+        updated = False
 
-        try:
-            self.scheduler.reschedule_job(
-                pair_job_id, run_time=pairs_dt
-            )
-            print(f"[SCHEDULER] Updated pairing time for cycle #{cycle_number} to {pairs_dt}")
-        except Exception as e:
-            print(f"[SCHEDULER] Failed to reschedule pairing job: {e}")
+        if self._job_exists(start_job_id):
+            try:
+                self.scheduler.reschedule_job(
+                    start_job_id, trigger=DateTrigger(run_date=join_dt)
+                )
+                updated = True
+                print(f"[SCHEDULER] Updated start time for cycle #{cycle_number} to {join_dt}")
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to reschedule start job: {e}")
+        else:
+            print(f"[SCHEDULER] No start job to reschedule for cycle #{cycle_number} (registration may be open)")
 
-        return True
+        if self._job_exists(pair_job_id):
+            try:
+                self.scheduler.reschedule_job(
+                    pair_job_id, trigger=DateTrigger(run_date=pairs_dt)
+                )
+                updated = True
+                print(f"[SCHEDULER] Updated pairing time for cycle #{cycle_number} to {pairs_dt}")
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to reschedule pairing job: {e}")
+        else:
+            print(f"[SCHEDULER] No pairing job to reschedule for cycle #{cycle_number}")
+
+        return updated
 
     async def resync_jobs(self):
         """Sync all scheduled jobs with DB entries. Remove missing, add missing."""
