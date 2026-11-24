@@ -1,6 +1,7 @@
 import os
 import sys
 import fcntl
+import time as _time
 import signal as signal_module
 
 # Fix SSL on pip-installed Python (macOS)
@@ -9,6 +10,14 @@ try:
     os.environ["SSL_CERT_FILE"] = certifi.where()
 except ImportError:
     pass
+
+
+def _apply_timezone():
+    """Honour TZ from .env for naive datetime.now() / the scheduler."""
+    tz = os.getenv("TZ")
+    if tz:
+        os.environ["TZ"] = tz
+        _time.tzset()
 
 
 class GracefulShutdown(Exception):
@@ -84,6 +93,7 @@ def _release_lock():
 
 async def main():
     load_env_file(".env")
+    _apply_timezone()
 
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("CHAT_ID")
