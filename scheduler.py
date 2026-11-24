@@ -5,12 +5,18 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.events import EVENT_JOB_MISSED
 from datetime import datetime, timedelta
 
+from audit import log as audit_log
+
 
 _active_scheduler = None
 
 # Allow a cycle to fire if the process was briefly down (deploy, restart).
 # Past this window the job is marked missed and explicitly reported.
 _MISFIRE_GRACE = 6 * 3600  # 6 hours
+
+# Tolerance for clock drift / job jitter before the start guard refuses to
+# publish a poll earlier than its scheduled join_start (seconds).
+_START_GUARD_TOLERANCE = 120
 
 # Guard against pathological backtracking on adversarial forbidden sets.
 _MATCH_BACKTRACK_BUDGET = 200000
@@ -130,6 +136,30 @@ class CycleScheduler:
 
         db = Database()
 
+        # Hard guard: never publish a poll before its scheduled join_start.
+        # APScheduler fires a past-dated DateTrigger immediately (within
+        # misfire_grace_time), so a stale/re-added start job can otherwise
+        # publish a poll hours early and let execute_pairing close the cycle
+        # with too few participants. Reschedule to the real join_start instead.
+        entry = db.get_entry(cycle_number)
+        if entry and entry.get("join_start"):
+            try:
+                planned_join = _parse_dt(entry["join_start"])
+            except ValueError:
+                planned_join = None
+            if planned_join is not None:
+                if datetime.now() < planned_join - timedelta(seconds=_START_GUARD_TOLERANCE):
+                    print(
+                        f"[SCHEDULER] Refusing early poll for cycle #{cycle_number}: "
+                        f"now {datetime.now()} < join_start {planned_join}. Rescheduling start job."
+                    )
+                    audit_log("poll_early_guard", cycle=cycle_number, join_start=entry["join_start"])
+                    self._rearm_job(
+                        f"start_{cycle_number}", self.send_start_message,
+                        cycle_number, planned_join,
+                    )
+                    return
+
         # Delete any still-open "join" polls from previous cycles so only one
         # active survey is ever present in the chat (avoids pressing a stale button).
         for old in db.get_open_start_messages(cycle_number):
@@ -162,6 +192,7 @@ class CycleScheduler:
             msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb)
             db.set_start_message_id(cycle_number, msg.message_id)
             db.set_entry_status(cycle_number, "active")
+            audit_log("poll_published", cycle=cycle_number, message_id=msg.message_id, join_start=entry.get("join_start") if entry else None)
         except Exception as e:
             print(f"[SCHEDULER] Error sending start message: {e}")
 
@@ -170,7 +201,32 @@ class CycleScheduler:
         from storage import Database
 
         db = Database()
+
+        # Hard guard: never close a cycle / form pairs before its scheduled
+        # pairs_time. A past-dated DateTrigger fires immediately within
+        # misfire_grace_time, which would pair prematurely and strand anyone
+        # who presses "Участвую!" afterwards with "Цикл уже завершён".
+        entry = db.get_entry(cycle_number)
+        if entry and entry.get("pairs_time"):
+            try:
+                planned_pairs = _parse_dt(entry["pairs_time"])
+            except ValueError:
+                planned_pairs = None
+            if planned_pairs is not None and datetime.now() < planned_pairs - timedelta(seconds=_START_GUARD_TOLERANCE):
+                print(
+                    f"[SCHEDULER] Refusing early pairing for cycle #{cycle_number}: "
+                    f"now {datetime.now()} < pairs_time {planned_pairs}. Rescheduling pairing job."
+                )
+                audit_log("pairing_early_guard", cycle=cycle_number, pairs_time=entry["pairs_time"])
+                self._rearm_job(
+                    f"pairing_{cycle_number}", self.execute_pairing,
+                    cycle_number, planned_pairs,
+                )
+                return
+
         participants = db.get_participants(cycle_number)
+        audit_log("pairing_start", cycle=cycle_number, participants=len(participants),
+                  usernames=",".join(p["username"] for p in participants) or None)
 
         if len(participants) < 2:
             if participants:
@@ -361,6 +417,25 @@ class CycleScheduler:
         """Check if a specific job ID already exists."""
         return any(j.id == job_id for j in self.scheduler.get_jobs())
 
+    def _rearm_job(self, job_id: str, func, cycle_number: int, run_date):
+        """Replace a one-shot job's trigger with a fresh DateTrigger at run_date.
+
+        A DateTrigger job that has already fired is removed from the store by
+        APScheduler before its coroutine body runs, so reschedule_job() fails.
+        Drop any leftover and re-add as a single-shot with no misfire grace so a
+        guarded early fire simply waits until the real time."""
+        try:
+            self.scheduler.remove_job(job_id)
+        except Exception:
+            pass
+        self.scheduler.add_job(
+            func=func,
+            trigger=DateTrigger(run_date=run_date),
+            id=job_id,
+            args=[cycle_number],
+            misfire_grace_time=1,
+        )
+
     async def add_job_for_cycle(self, cycle_number: int, join_start: str, pairs_time: str, repeat_days: int, add_start: bool = True, advance: bool = True):
         """Add jobs for a new schedule entry.
 
@@ -413,6 +488,8 @@ class CycleScheduler:
                 misfire_grace_time=_MISFIRE_GRACE,
             )
             print(f"[SCHEDULER] Added start job for cycle #{cycle_number}: {join_dt}")
+            audit_log("job_added", cycle=cycle_number, job=start_job_id,
+                      run_date=join_dt.isoformat(), in_past=join_dt <= datetime.now())
         elif not add_start:
             print(f"[SCHEDULER] Skipped start job for active cycle #{cycle_number}")
         else:
@@ -427,6 +504,8 @@ class CycleScheduler:
                 misfire_grace_time=_MISFIRE_GRACE,
             )
             print(f"[SCHEDULER] Added pairing job for cycle #{cycle_number}: {pairs_dt}")
+            audit_log("job_added", cycle=cycle_number, job=pair_job_id,
+                      run_date=pairs_dt.isoformat(), in_past=pairs_dt <= datetime.now())
         else:
             print(f"[SCHEDULER] Pairing job for cycle #{cycle_number} already exists")
 

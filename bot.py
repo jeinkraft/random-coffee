@@ -223,10 +223,16 @@ def make_inline_button(joined: bool, cycle_number: int) -> InlineKeyboardMarkup:
 @dp.callback_query(F.data.startswith(("join_", "joined_")))
 async def cb_subscription(callback: CallbackQuery):
     from storage import Database
+    from audit import log as audit_log
     from_user_id = callback.from_user.id
     username = callback.from_user.username or ""
     action, cycle_num_str = callback.data.split("_", 1)
     cycle_number = int(cycle_num_str)
+
+    def _verdict(result, **extra):
+        audit_log("button_press", action=action, cycle=cycle_number,
+                  user_id=from_user_id, username=username or None,
+                  result=result, **extra)
 
     try:
         db = Database()
@@ -237,18 +243,21 @@ async def cb_subscription(callback: CallbackQuery):
         source_chat = callback.message.chat.id if callback.message else None
         if source_chat != CHAT_ID:
             print(f"[CALLBACK] DENY join_{cycle_number}: pressed in chat {source_chat}, not CHAT_ID {CHAT_ID}")
+            _verdict("deny_wrong_chat", source_chat=source_chat)
             await callback.answer("Кнопка работает только в чате клуба.", show_alert=True)
             return
 
         # Проверить что такой цикл существует
         cycle_row = db._get_cycle_by_number(cycle_number)
         if not cycle_row:
+            _verdict("deny_not_found")
             await callback.answer("Этот цикл не найден.", show_alert=True)
             return
 
         # Запретить повторные нажатия для completed/closed циклов
         status = cycle_row.get("status", "")
         if status == "completed":
+            _verdict("deny_completed", status=status)
             await callback.answer("Цикл уже завершён.", show_alert=True)
             return
 
@@ -257,30 +266,37 @@ async def cb_subscription(callback: CallbackQuery):
 
         if action == "joined":
             if not can_join:
+                _verdict("deny_closed_joined", status=status)
                 await callback.answer(f"Регистрация в этом цикле уже закрыта (статус: {status}).", show_alert=True)
             else:
+                _verdict("already_participating", status=status)
                 await callback.answer("Вы уже участвуете в этом цикле! 🎲", show_alert=True)
             return
 
         if not can_join:
+            _verdict("deny_closed", status=status)
             await callback.answer(f"Регистрация в этом цикле уже закрыта (статус: {status}).", show_alert=True)
             return
 
         already_in = db.is_participant(cycle_number, from_user_id)
         if already_in:
+            _verdict("already_in", status=status)
             await callback.answer("Вы уже записаны!", show_alert=True)
             return
 
         success = db.add_participant(cycle_number, from_user_id, username)
         if success:
+            _verdict("added", status=status)
             display = username or (callback.from_user.first_name or "")
             label = display if display.startswith("@") else (f"@{display}" if display else "")
             toast = f"{label}, вы записаны на этот цикл! 🎲" if label else "Вы записаны на этот цикл! 🎲"
             await callback.answer(toast, show_alert=True)
         else:
+            _verdict("add_failed", status=status)
             await callback.answer("Ошибка при записи. Попробуйте позже.", show_alert=True)
     except Exception as e:
         import traceback
+        _verdict("error", error=str(e))
         print(f"[CALLBACK ERROR] {e}\n{traceback.format_exc()}")
         await callback.answer("Произошла ошибка, попробуйте позже.", show_alert=True)
 

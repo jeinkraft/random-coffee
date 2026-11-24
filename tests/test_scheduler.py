@@ -375,3 +375,69 @@ class TestSeriesAndOverlap:
             assert db.get_entry(1)["series_enabled"] == 0
         finally:
             _cleanup()
+
+
+class TestEarlyFireGuard:
+    """A past-dated DateTrigger fires immediately (within misfire_grace_time).
+    Both guards must refuse to publish/close a cycle before its planned time,
+    so a prematurely-fired trigger cannot strand a later button press with
+    'Цикл уже завершён'."""
+
+    def test_send_start_message_refuses_early(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() + timedelta(hours=2)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(hours=2, minutes=1)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.send_start_message(1))
+
+            # Guard tripped: never flipped to active, no Telegram call.
+            assert db.get_entry(1)["status"] == "upcoming"
+            assert "start_1" in {j.id for j in s.scheduler.get_jobs()}
+        finally:
+            _cleanup()
+
+    def test_execute_pairing_refuses_early(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() + timedelta(hours=2)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(hours=2, minutes=1)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+            db.set_entry_status(1, "active")
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.execute_pairing(1))
+
+            # Guard tripped before counting participants: cycle not completed.
+            assert db.get_entry(1)["status"] == "active"
+            assert "pairing_1" in {j.id for j in s.scheduler.get_jobs()}
+        finally:
+            _cleanup()
+
+    def test_execute_pairing_proceeds_at_or_after_time(self):
+        # A trigger that fires at/after pairs_time must NOT be blocked (otherwise
+        # cycles never close). Zero participants -> <2 branch -> completes, and the
+        # bot send is wrapped in try/except so no real bot is needed.
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            past = (datetime.now() - timedelta(minutes=1)).strftime("%d.%m.%Y %H:%M")
+            past2 = (datetime.now() - timedelta(minutes=5)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, past2, past, 0)
+            db.set_entry_status(1, "active")
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.execute_pairing(1))
+            assert db.get_entry(1)["status"] == "completed"
+        finally:
+            _cleanup()
