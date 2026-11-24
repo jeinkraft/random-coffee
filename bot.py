@@ -85,6 +85,25 @@ class IsAdmin(BaseFilter):
             return False
 
 
+class IsAdminPrivate(BaseFilter):
+    """Админ-настройки принимаются только в личной переписке с ботом, как обещает
+    README. В общем чате клуба такие команды выполняться не должны, чтобы ответ
+    (даты расписания, статусы) не видели все участники."""
+    async def __call__(self, message: types.Message, bot: Bot) -> bool:
+        if message.chat.type != "private":
+            print(f"[IsAdminPrivate] DENY non-private chat={message.chat.id} type={message.chat.type}")
+            return False
+        try:
+            admin_ids = await _get_admin_ids(bot)
+            ok = message.from_user.id in admin_ids
+            if not ok:
+                print(f"[IsAdminPrivate] DENY user={message.from_user.id} not admin")
+            return ok
+        except Exception as e:
+            print(f"[IsAdminPrivate] ERROR get_chat_administrators: {e}")
+            return False
+
+
 def setup(bot_token: str, chat_id: str):
     global CHAT_ID, _bot
     CHAT_ID = int(chat_id)
@@ -216,7 +235,22 @@ async def cmd_help(message: types.Message):
 # ===================== ADMIN COMMANDS =====================
 
 
-@dp.message(Command("config"), IsAllowedContext(), IsAdmin())
+_CONFIG_COMMANDS = ("/config", "/list-schedule", "/schedule", "/update", "/delete", "/disable", "/enable")
+
+
+class IsGroupSettingsCommand(BaseFilter):
+    """Команда настройки, введённая не в личке (например в клубном чате)."""
+    async def __call__(self, message: types.Message) -> bool:
+        return message.chat.type != "private" and bool(message.text) and message.text.startswith(_CONFIG_COMMANDS)
+
+
+@dp.message(IsGroupSettingsCommand())
+async def cmd_settings_in_group(message: types.Message):
+    """Настройки клуба только в личке — в общем чате не светим датами и статусами."""
+    await message.answer("🔒 Команды настройки доступны только в личной переписке с ботом. Напишите мне лично.")
+
+
+@dp.message(Command("config"), IsAdminPrivate())
 async def cmd_config(message: types.Message):
     await message.answer(
         "📅 Управление расписанием:\n\n"
@@ -234,7 +268,7 @@ async def cmd_config(message: types.Message):
 # ===================== SCHEDULE MANAGEMENT COMMANDS =====================
 
 
-@dp.message(Command("list-schedule"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("list-schedule"), IsAdminPrivate())
 async def cmd_list_schedule(message: types.Message):
     from storage import Database
     db = Database()
@@ -259,7 +293,7 @@ async def cmd_list_schedule(message: types.Message):
     await message.answer("\n".join(lines))
 
 
-@dp.message(Command("schedule"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("schedule"), IsAdminPrivate())
 async def cmd_add_schedule(message: types.Message):
     """Добавить новый цикл в расписание."""
     from scheduler import get_scheduler
@@ -309,7 +343,7 @@ async def cmd_add_schedule(message: types.Message):
     )
 
 
-@dp.message(Command("update"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("update"), IsAdminPrivate())
 async def cmd_update_schedule(message: types.Message):
     """Изменить существующий цикл по номеру."""
     from scheduler import get_scheduler
@@ -365,7 +399,7 @@ async def cmd_update_schedule(message: types.Message):
     await message.answer(f"✅ Цикл #{cycle_num} обновлён{rtext}")
 
 
-@dp.message(Command("delete"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("delete"), IsAdminPrivate())
 async def cmd_delete_schedule(message: types.Message):
     """Удалить цикл из расписания."""
     from scheduler import get_scheduler
@@ -411,7 +445,7 @@ async def cmd_delete_schedule(message: types.Message):
 
 
 
-@dp.message(Command("disable"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("disable"), IsAdminPrivate())
 async def cmd_disable(message: types.Message):
     from scheduler import get_scheduler
     sched = get_scheduler()
@@ -425,7 +459,7 @@ async def cmd_disable(message: types.Message):
     )
 
 
-@dp.message(Command("enable"), IsAllowedContext(), IsAdmin())
+@dp.message(Command("enable"), IsAdminPrivate())
 async def cmd_enable(message: types.Message):
     from scheduler import get_scheduler
     sched = get_scheduler()
