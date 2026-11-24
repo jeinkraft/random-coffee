@@ -302,9 +302,9 @@ async def handle_my_chat_member(update: types.ChatMemberUpdated, bot: Bot):
 # ===================== PRIVATE MESSAGE HANDLERS =====================
 
 
-@dp.message(Command("start"), IsPrivate())
+@dp.message(Command("start"))
 async def cmd_start(message: types.Message, bot: Bot):
-    is_admin = await _is_admin(bot, message.from_user.id)
+    is_admin = message.chat.type == "private" and await _is_admin(bot, message.from_user.id)
     if is_admin:
         await message.answer(
             "👋 Привет, администратор!\n\n"
@@ -320,16 +320,18 @@ async def cmd_start(message: types.Message, bot: Bot):
     else:
         await message.answer(
             "👋 Привет!\n\n"
-            "Я — бот Random Coffee клуба Tech Analyst.\n"
+            "Я — бот Random Coffee клуба Tech Analyst.\n\n"
+            "Когда стартует цикл — я опубликую в чате опрос «Участвовать?». "
+            "Нажми кнопку — и получишь случайную пару.\n\n"
             "Настраивать бота могут только администраторы.\n"
             "Могу показать историю вашего участия в Random Coffee — "
-            "введите команду /my-history."
+            "напишите мне в личку и введите команду /my-history."
         )
 
 
-@dp.message(Command("help"), IsPrivate())
+@dp.message(Command("help"))
 async def cmd_help(message: types.Message, bot: Bot):
-    is_admin = await _is_admin(bot, message.from_user.id)
+    is_admin = message.chat.type == "private" and await _is_admin(bot, message.from_user.id)
     base = (
         "🎲 *Random Coffee — случайные пары*\n\n"
         "Когда начинается цикл — я опубликую в чате клуба опрос «Участвовать?». "
@@ -344,7 +346,7 @@ async def cmd_help(message: types.Message, bot: Bot):
             "/disable, /enable — пауза бота"
         )
     else:
-        base += "/my-history — ваша история участия"
+        base += "Напишите мне в личку команду /my-history — покажу вашу историю участия."
     await message.answer(base, parse_mode="Markdown")
 
 
