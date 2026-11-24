@@ -20,21 +20,24 @@ superseded: ADR-003-membership-check
 4. Никаких команд `/join` / `/leave` для обычных участников
 
 Защита от взаимодействия вне чаптера (FR-7):
-- Если кто-то пишет боту в личке (`chat.type == 'private'`) → бот отвечает: «Я работаю только в рамках закрытого клуба.»
-- Если кто-то пытается добавить бота в свой чат (update `new_chat_members` / `left_chat_member`) → бот молча выходит из группы (`bot.leave_chat()`)
-- Команды настроек (`/config *`, `/disable`, `/enable`) принимаются только из личного чата авторизованных администраторов
+- Добавление бота в чужую группу/канал (`my_chat_member`, `chat.id != CHAT_ID`) → бот молча выходит из группы (`bot.leave_chat()`).
+- Посторонний, запустивший `/start` в личке, получает фразу про закрытый клуб и ссылку на него. Прочие команды постороннему в личке не отвечают (логируются как неизвестные); команды участника (`/history`, `/my-history`, `/help`) работают в клубном чате.
+- Команды настроек (`/schedule`, `/update`, `/delete`, `/list-schedule`, `/disable`, `/enable`, `/config`) принимаются только в личном чате авторизованных администраторов (фильтр `IsAdminPrivate`, FR-8); при вводе в клубном чате бот просит написать ему лично.
 
-Структура таблицы `cycle_participants`:
+Структура таблицы `cycle_participants` (как в коде):
 ```sql
 CREATE TABLE cycle_participants (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cycle_id INTEGER NOT NULL,
-    telegram_user_id BIGINT UNIQUE NOT NULL,
+    telegram_user_id BIGINT NOT NULL,
     username TEXT,
     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (cycle_id) REFERENCES cycles(id)
+    FOREIGN KEY (cycle_id) REFERENCES cycles(id) ON DELETE CASCADE,
+    UNIQUE(cycle_id, telegram_user_id)
 );
 ```
+> `UNIQUE(cycle_id, telegram_user_id)` — один и тот же пользователь может состоять
+> в разных циклах, но не дважды в одном. Составы циклов не удаляются (FR-4/FR-5).
 
 ## Consequences
 - ✅ Участники не нужно помнить команду — один клик по кнопке
