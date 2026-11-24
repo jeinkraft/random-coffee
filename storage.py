@@ -7,7 +7,10 @@ DB_PATH = os.environ.get("DB_PATH", "bot_data/bot.db")
 
 class Database:
     def __init__(self, db_path=None):
-        self._db_path = db_path or DB_PATH
+        # Read DB_PATH at call time so tests (and runtime that sets the env
+        # after import) are honoured by the no-arg Database() used across the
+        # scheduler. Falls back to the module default.
+        self._db_path = db_path or os.environ.get("DB_PATH", DB_PATH)
         self._lock = None  # thread safety
 
     def _get_connection(self) -> sqlite3.Connection:
