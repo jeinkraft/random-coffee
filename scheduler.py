@@ -247,6 +247,7 @@ class CycleScheduler:
                 db.add_pair(cycle_number, a, b)
             db.set_cycle_status(cycle_number, "published")
             db.set_entry_status(cycle_number, "published")
+            await self._schedule_next_cycle(cycle_number)
 
         # Remove the now-stale "join" poll for this finished cycle.
         own = db.get_cycle_with_message_id(cycle_number)
@@ -262,6 +263,51 @@ class CycleScheduler:
 
         db.cleanup_old_pairs()
         db.cleanup_inactive_users()
+
+    async def _schedule_next_cycle(self, cycle_number: int):
+        """After publishing a cycle, create the next recurring cycle based on
+        repeat_interval_days. Registration opens one interval after this
+        cycle's registration opened, and its pairs publish one interval after
+        this cycle's pairs (preserving the registration→pairs gap)."""
+        from storage import Database
+
+        db = Database()
+        entries = db.get_all_entries()
+        cur = next((e for e in entries if e["cycle_number"] == cycle_number), None)
+        if not cur:
+            return
+        repeat = cur.get("repeat_interval_days") or 0
+        if repeat <= 0:
+            return
+
+        # If an admin already scheduled a future cycle manually, do not create
+        # a duplicate.
+        if any(e["cycle_number"] > cycle_number for e in entries):
+            print(f"[SCHEDULER] Future cycle already scheduled; skipping auto-create after #{cycle_number}")
+            return
+
+        try:
+            join_dt = _parse_dt(cur["join_start"]) + timedelta(days=repeat)
+            pairs_dt = _parse_dt(cur["pairs_time"]) + timedelta(days=repeat)
+        except ValueError:
+            print(f"[SCHEDULER] Cannot schedule next cycle after #{cycle_number}: bad dates")
+            return
+
+        # Keep the registration→pairs gap valid and never schedule in the past.
+        join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat)
+        if pairs_dt <= join_dt:
+            print(f"[SCHEDULER] Skipping next-cycle auto-create for #{cycle_number}: non-increasing dates")
+            return
+
+        next_cnr = db.next_cycle_number()
+        jfmt = join_dt.strftime("%d.%m.%Y %H:%M")
+        pfmt = pairs_dt.strftime("%d.%m.%Y %H:%M")
+        if not db.add_schedule_entry(next_cnr, jfmt, pfmt, repeat):
+            print(f"[SCHEDULER] Next cycle #{next_cnr} already exists; not auto-creating")
+            return
+
+        await self.add_job_for_cycle(next_cnr, jfmt, pfmt, repeat)
+        print(f"[SCHEDULER] Auto-created next cycle #{next_cnr} (start {jfmt}, pairs {pfmt})")
 
     def _advance_schedule(self, join_dt, pairs_dt, repeat_days, now=None):
         if now is None:
