@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, ChatJoinRequest, InlineKeyboardButton, 
 from storage import Database
 
 
-CHAT_ID: int = 0
+CHAT_ID: int | str = 0
 _bot: Bot | None = None
 ALLOWED_USER_IDS: set[int] = set()
 dp = Dispatcher()
@@ -106,10 +106,41 @@ class IsAdminPrivate(BaseFilter):
 
 def setup(bot_token: str, chat_id: str):
     global CHAT_ID, _bot
-    CHAT_ID = int(chat_id)
+    chat_id = (chat_id or "").strip()
 
     from aiogram.client.session.aiohttp import AiohttpSession
     _bot = Bot(token=bot_token, session=AiohttpSession())
+
+    if chat_id.lstrip("-").isdigit():
+        CHAT_ID = int(chat_id)
+    else:
+        # @username or other non-numeric form: keep the string for now and
+        # resolve to a numeric id in resolve_chat_id() before polling, so we
+        # never crash on a README-valid value like "@clubname".
+        CHAT_ID = chat_id
+
+
+async def resolve_chat_id() -> int:
+    """Ensure CHAT_ID is numeric. Resolves a '@username' public chat to its
+    numeric id via the Telegram API so handlers comparing message.chat.id work.
+    Exits with a clear message if the value cannot be resolved (instead of
+    crash-looping the container)."""
+    global CHAT_ID
+    if isinstance(CHAT_ID, int):
+        return CHAT_ID
+
+    raw = str(CHAT_ID).strip()
+    candidate = raw[1:] if raw.startswith("@") else raw
+    try:
+        chat = await _bot.get_chat(candidate)
+        CHAT_ID = chat.id
+        print(f"OK Resolved chat '{raw}' -> {CHAT_ID}")
+        return CHAT_ID
+    except Exception as e:
+        import sys
+        print(f"ERROR: Cannot resolve CHAT_ID '{raw}': {e}. "
+              "Set CHAT_ID to a numeric id (e.g. -100XXXXXXXXXX) or the exact public username.", flush=True)
+        sys.exit(1)
 
 
 async def check_admin(from_user_id: int) -> bool:

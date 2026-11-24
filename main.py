@@ -98,6 +98,8 @@ async def main():
     import bot
     bot.setup(bot_token, chat_id)
 
+    await bot.resolve_chat_id()
+
     from storage import Database
     db = Database()
     db.initialize()
