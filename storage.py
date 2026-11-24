@@ -82,23 +82,36 @@ class Database:
                 );
             """)
 
-            # Migrate old single-row schedule → first entry in schedule_entries
-            try:
-                cur1 = conn.execute(
-                    "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
-                )
-                row = cur1.fetchone()
-                if row:
-                    max_cnr = conn.execute("SELECT MAX(cycle_number) FROM schedule_entries").fetchone()[0] or 0
-                    new_num = max_cnr + 1
-                    conn.execute(
-                        """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, status)
-                           VALUES (?, ?, ?, ?, 'upcoming')""",
-                        (new_num, row[0], row[1], row[2] or 7),
+            # Migrate old single-row schedule → first entry in schedule_entries.
+            # Run once: without a guard, every initialize() (and the restart
+            # path's load_old_schedule) re-inserted a fresh copy of the legacy
+            # schedule, multiplying cycles in old DBs.
+            migrated = conn.execute(
+                "SELECT value FROM settings WHERE key='migrated_v1'"
+            ).fetchone()
+            if not migrated:
+                try:
+                    cur1 = conn.execute(
+                        "SELECT join_start, pairs_time, repeat_interval_days FROM schedules LIMIT 1"
                     )
-                    print(f"[DB] Migrated old schedule to entries#{new_num}")
-            except Exception:
-                pass
+                    row = cur1.fetchone()
+                    if row:
+                        max_cnr = conn.execute("SELECT MAX(cycle_number) FROM schedule_entries").fetchone()[0] or 0
+                        new_num = max_cnr + 1
+                        conn.execute(
+                            """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, status)
+                               VALUES (?, ?, ?, ?, 'upcoming')""",
+                            (new_num, row[0], row[1], row[2] or 7),
+                        )
+                        print(f"[DB] Migrated old schedule to entries#{new_num}")
+                        # Drop the legacy row so restart's load_old_schedule
+                        # cannot resurrect it as a duplicate entry.
+                        conn.execute("DELETE FROM schedules")
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES ('migrated_v1', '1')"
+                    )
+                except Exception:
+                    pass
 
             conn.commit()
         finally:
