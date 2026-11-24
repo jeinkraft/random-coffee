@@ -72,8 +72,15 @@ class IsAllowedContext(BaseFilter):
 
 
 class IsAdmin(BaseFilter):
-    """Проверяет, что пользователь является администратором группы CHAT_ID."""
+    """Админ группы CHAT_ID, либо id из BOT_ALLOWED_USERS когда задан.
+    env.example: когда BOT_ALLOWED_USERS непустой — бот отвечает только
+    этим id, без проверки через API."""
     async def __call__(self, message: types.Message, bot: Bot) -> bool:
+        if ALLOWED_USER_IDS:
+            ok = message.from_user.id in ALLOWED_USER_IDS
+            if not ok:
+                print(f"[IsAdmin] DENY user={message.from_user.id} not in BOT_ALLOWED_USERS ({len(ALLOWED_USER_IDS)})")
+            return ok
         try:
             admin_ids = await _get_admin_ids(bot)
             ok = message.from_user.id in admin_ids
@@ -93,6 +100,11 @@ class IsAdminPrivate(BaseFilter):
         if message.chat.type != "private":
             print(f"[IsAdminPrivate] DENY non-private chat={message.chat.id} type={message.chat.type}")
             return False
+        if ALLOWED_USER_IDS:
+            ok = message.from_user.id in ALLOWED_USER_IDS
+            if not ok:
+                print(f"[IsAdminPrivate] DENY user={message.from_user.id} not in BOT_ALLOWED_USERS")
+            return ok
         try:
             admin_ids = await _get_admin_ids(bot)
             ok = message.from_user.id in admin_ids
@@ -105,11 +117,18 @@ class IsAdminPrivate(BaseFilter):
 
 
 def setup(bot_token: str, chat_id: str):
-    global CHAT_ID, _bot
+    global CHAT_ID, _bot, ALLOWED_USER_IDS
     chat_id = (chat_id or "").strip()
 
     from aiogram.client.session.aiohttp import AiohttpSession
     _bot = Bot(token=bot_token, session=AiohttpSession())
+
+    # Optional static admin allow-list for private commands (no Telegram API
+    # round-trip when set). Empty means: check admins via get_chat_administrators.
+    raw_allowed = os.getenv("BOT_ALLOWED_USERS", "") or ""
+    ALLOWED_USER_IDS = {int(x) for x in raw_allowed.replace(";", ",").split(",") if x.strip().lstrip("-").isdigit()}
+    if ALLOWED_USER_IDS:
+        print(f"OK BOT_ALLOWED_USERS: {len(ALLOWED_USER_IDS)} user(s) allowed without API check")
 
     if chat_id.lstrip("-").isdigit():
         CHAT_ID = int(chat_id)
