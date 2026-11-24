@@ -507,20 +507,30 @@ async def cmd_enable(message: types.Message):
 
 @dp.message(Command("history"), IsAllowedContext())
 async def cmd_history(message: types.Message):
+    """Показываем последние циклы так же, как /list-schedule: дата берётся из
+    расписания (а не из времени вставки строки cycles), статусы — те же."""
     from storage import Database
     db = Database()
-    conn = db._get_connection()
-    try:
-        cursor = conn.execute(
-            "SELECT cycle_number, started_at, status FROM cycles ORDER BY cycle_number DESC LIMIT 5"
-        )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
+    entries = sorted(
+        db.get_all_entries(),
+        key=lambda e: e["cycle_number"],
+        reverse=True,
+    )[:5]
+
+    status_map = {
+        "upcoming": "⏳",
+        "active": "🟢",
+        "published": "✅",
+        "completed": "❌",
+    }
 
     history = []
-    for row in rows:
-        history.append(f"# {row[0]} • {row[1]} • {row[2]}")
+    for entry in entries:
+        icon = status_map.get(entry["status"], "❓")
+        rtext = f", повтор каждые {entry['repeat_interval_days']} дн." if entry["repeat_interval_days"] > 0 else ""
+        history.append(
+            f"{icon} #{entry['cycle_number']} • регистрация {entry['join_start']} • пары {entry['pairs_time']} {rtext}"
+        )
 
     if history:
         await message.answer("📜 Последние циклы:\n" + "\n".join(history))
