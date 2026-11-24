@@ -2,10 +2,15 @@ import random
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.events import EVENT_JOB_MISSED
 from datetime import datetime, timedelta
 
 
 _active_scheduler = None
+
+# Allow a cycle to fire if the process was briefly down (deploy, restart).
+# Past this window the job is marked missed and explicitly reported.
+_MISFIRE_GRACE = 6 * 3600  # 6 hours
 
 # Guard against pathological backtracking on adversarial forbidden sets.
 _MATCH_BACKTRACK_BUDGET = 200000
@@ -344,7 +349,13 @@ class CycleScheduler:
             return False
 
         if advance:
-            join_dt, pairs_dt = self._advance_schedule(join_dt, pairs_dt, repeat_days)
+            adv_join, adv_pairs = self._advance_schedule(join_dt, pairs_dt, repeat_days)
+            if (adv_join, adv_pairs) != (join_dt, pairs_dt):
+                jfmt = adv_join.strftime("%d.%m.%Y %H:%M")
+                pfmt = adv_pairs.strftime("%d.%m.%Y %H:%M")
+                db.update_schedule_entry(cycle_number, join_start=jfmt, pairs_time=pfmt)
+                print(f"[SCHEDULER] Persisted advanced dates for cycle #{cycle_number}: start {jfmt}, pairs {pfmt}")
+                join_dt, pairs_dt = adv_join, adv_pairs
 
         start_job_id = f"start_{cycle_number}"
         pair_job_id = f"pairing_{cycle_number}"
@@ -366,6 +377,7 @@ class CycleScheduler:
                 trigger=DateTrigger(run_date=join_dt),
                 id=start_job_id,
                 args=[cycle_number],
+                misfire_grace_time=_MISFIRE_GRACE,
             )
             print(f"[SCHEDULER] Added start job for cycle #{cycle_number}: {join_dt}")
         elif not add_start:
@@ -379,6 +391,7 @@ class CycleScheduler:
                 trigger=DateTrigger(run_date=pairs_dt),
                 id=pair_job_id,
                 args=[cycle_number],
+                misfire_grace_time=_MISFIRE_GRACE,
             )
             print(f"[SCHEDULER] Added pairing job for cycle #{cycle_number}: {pairs_dt}")
         else:
@@ -623,9 +636,42 @@ class CycleScheduler:
 
         # Always start the scheduler, even with zero jobs, so that later
         # /schedule calls can register jobs into a running scheduler.
+        self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
         self.scheduler.start()
         jobs = [j.id for j in self.scheduler.get_jobs()]
         print(f"[SCHEDULER] Started with {len(entries) if entries else 0} entries, {len(jobs)} jobs: {jobs}")
+
+    def _on_job_missed(self, event):
+        """A trigger's window elapsed without firing — never silent."""
+        run_time = event.scheduled_run_time
+        job_id = event.job_id or "?"
+        try:
+            missed_by = datetime.now().astimezone() - run_time
+            window = f"просрочено на {missed_by}"
+        except Exception:
+            window = f"запланировано на {run_time}"
+        print(f"[SCHEDULER] MISSED job {job_id}: {window}. The job was dropped.")
+
+        async def notify():
+            try:
+                from bot import CHAT_ID, get_bot_instance, _get_admin_ids
+                bot = get_bot_instance()
+                admin_ids = await _get_admin_ids(bot)
+                text = f"⚠️ Сработывание `{job_id}` было пропущено ({window}). Проверьте планировщик."
+                for admin_id in admin_ids:
+                    try:
+                        await bot.send_message(chat_id=admin_id, text=text)
+                    except Exception as e:
+                        print(f"[SCHEDULER] Failed to DM admin {admin_id}: {e}")
+            except Exception as e:
+                print(f"[SCHEDULER] Failed to notify admins about missed job: {e}")
+
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(notify())
+        except RuntimeError:
+            print("[SCHEDULER] No running loop to notify about missed job")
 
     async def load_old_schedule(self):
         from storage import Database
