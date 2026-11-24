@@ -14,29 +14,6 @@ ALLOWED_USER_IDS: set[int] = set()
 dp = Dispatcher()
 
 
-def _create_ssl_context():
-    import ssl
-
-    # Try certifi first (pip-installed Python on macOS doesn't have system certs)
-    try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        pass
-
-    # Try system defaults
-    try:
-        return ssl.create_default_context()
-    except Exception:
-        pass
-
-    # Last resort: disable verification
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-
 async def _get_admin_ids(bot: Bot) -> set[int]:
     """Fetch admin user IDs with retries to survive transient Telegram/network errors."""
     import asyncio

@@ -646,8 +646,14 @@ class CycleScheduler:
 
     def _on_job_missed(self, event):
         """A trigger's window elapsed without firing — never silent."""
-        run_time = event.scheduled_run_time
-        job_id = event.job_id or "?"
+        job_id = getattr(event, "job_id", None) or "?"
+        # Misfire events are JobSubmissionEvent with scheduled_run_times (list);
+        # other event types may carry a single scheduled_run_time.
+        run_time = getattr(event, "scheduled_run_time", None)
+        if run_time is None:
+            run_times = getattr(event, "scheduled_run_times", None)
+            if run_times:
+                run_time = run_times[0]
         try:
             missed_by = datetime.now().astimezone() - run_time
             window = f"просрочено на {missed_by}"

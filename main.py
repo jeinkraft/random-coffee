@@ -53,37 +53,29 @@ _PID_FILE = ".bot.pid"
 _pid_fd = None
 
 
-def _kill_old_bot():
-    """Если на pidfile есть PID старого бота — шлём ему SIGTERM."""
-    try:
-        with open(_PID_FILE) as f:
-            old_pid = int(f.read().strip())
-    except (FileNotFoundError, ValueError):
-        return
-    try:
-        os.kill(old_pid, signal_module.SIGTERM)
-        print(f"[MAIN] Sent SIGTERM to old bot (PID {old_pid})")
-    except ProcessLookupError:
-        print(f"[MAIN] Old PID {old_pid} already gone, stale pidfile.")
-
-
 def _try_acquire_lock():
+    """Acquire the pidfile lock via flock and record our pid.
+
+    We never send SIGTERM to whatever pid is in the file: that pid may have
+    been recycled to an unrelated process, and once flock gives us the lock the
+    previous holder is already gone anyway. flock is the sole single-instance
+    mechanism — if another live instance holds it, we exit instead of clobbering.
+    """
     global _pid_fd
-    _kill_old_bot()
-    _pid_fd = open(_PID_FILE, 'w')
+    _pid_fd = open(_PID_FILE, "a+")
     try:
         fcntl.flock(_pid_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _pid_fd.write(str(os.getpid()))
-        _pid_fd.flush()
-        return True
     except IOError:
-        try:
-            _pid_fd.close()
-        except Exception:
-            pass
+        _pid_fd.close()
         _pid_fd = None
         print("[MAIN] ERROR: Another bot instance is already running.", flush=True)
         return False
+
+    _pid_fd.seek(0)
+    _pid_fd.truncate()
+    _pid_fd.write(str(os.getpid()))
+    _pid_fd.flush()
+    return True
 
 
 def _release_lock():

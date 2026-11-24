@@ -379,7 +379,6 @@ class Database:
     # ---- PARTICIPANTS ----
 
     def add_participant(self, cycle_number: int, telegram_user_id: int, username: str | None = None):
-        import threading
         conn = self._get_connection()
         try:
             cursor = conn.execute("SELECT id FROM cycles WHERE cycle_number=?", (cycle_number,))
@@ -401,27 +400,6 @@ class Database:
             except sqlite3.IntegrityError:
                 print(f"[DB] Duplicate participant {telegram_user_id} for cycle #{cycle_number}")
                 success = False
-            except sqlite3.OperationalError as e:
-                if "database is locked" in str(e).lower():
-                    print(f"[DB] Database locked for cycle #{cycle_number}, retrying...")
-                    conn.rollback()
-                    import time
-                    time.sleep(0.1)
-                    conn2 = self._get_connection()
-                    try:
-                        conn2.execute(
-                            """INSERT INTO cycle_participants (cycle_id, telegram_user_id, username)
-                               VALUES (?, ?, ?)""",
-                            (cycle_id, telegram_user_id, username),
-                        )
-                        conn2.commit()
-                        success = True
-                    except sqlite3.IntegrityError:
-                        success = False
-                    finally:
-                        conn2.close()
-                else:
-                    raise
             finally:
                 conn.close()
             return success
