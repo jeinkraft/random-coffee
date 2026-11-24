@@ -28,6 +28,13 @@ def _handle_graceful_shutdown(signum, frame):
     raise GracefulShutdown("SIGTERM received")
 
 
+def _strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+        return value[1:-1].strip()
+    return value
+
+
 def load_env_file(filename=".env"):
     if not os.path.exists(filename):
         return False
@@ -38,7 +45,7 @@ def load_env_file(filename=".env"):
                 continue
             if "=" in line:
                 key, value = line.split("=", 1)
-                os.environ[key.strip()] = value.strip()
+                os.environ[key.strip()] = _strip_quotes(value)
     return True
 
 

@@ -24,8 +24,18 @@ if [ ! -f "$ENV_FILE" ]; then
 fi
 
 # 2. Проверка что переменные заполнены
-TOKEN=$(grep "^TELEGRAM_BOT_TOKEN=" "$ENV_FILE" | cut -d'=' -f2)
-CHAT_ID=$(grep "^CHAT_ID=" "$ENV_FILE" | cut -d'=' -f2)
+# Strip surrounding single/double quotes so TELEGRAM_BOT_TOKEN="123:TEST"
+# is validated (and later passed on) as the unquoted value.
+unquote() {
+    local v="$1"
+    case "$v" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "$v"
+}
+TOKEN=$(unquote "$(grep "^TELEGRAM_BOT_TOKEN=" "$ENV_FILE" | cut -d'=' -f2)")
+CHAT_ID=$(unquote "$(grep "^CHAT_ID=" "$ENV_FILE" | cut -d'=' -f2)")
 
 if [ -z "$TOKEN" ] || [ "$TOKEN" = "ВАШ_ТОКЕН_ЗДЕСЬ" ]; then
     echo "❌ TELEGRAM_BOT_TOKEN не заполнен в .env"
