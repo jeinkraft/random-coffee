@@ -350,10 +350,14 @@ async def cmd_add_schedule(message: types.Message):
         return
 
     try:
-        datetime.strptime(join_str, "%d.%m.%Y %H:%M")
-        datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
+        join_dt = datetime.strptime(join_str, "%d.%m.%Y %H:%M")
+        pairs_dt = datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
     except ValueError:
         await message.answer("❌ Неверный формат даты. Используйте DD.MM.YYYY HH:mm (например, 10.12.2026 14:00)")
+        return
+
+    if pairs_dt <= join_dt:
+        await message.answer("❌ Время публикации пар должно быть позже времени открытия регистрации.")
         return
 
     db = Database()
@@ -400,10 +404,14 @@ async def cmd_update_schedule(message: types.Message):
     pairs_str = f"{tokens[4]} {tokens[5]}"
 
     try:
-        datetime.strptime(join_str, "%d.%m.%Y %H:%M")
-        datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
+        join_dt = datetime.strptime(join_str, "%d.%m.%Y %H:%M")
+        pairs_dt = datetime.strptime(pairs_str, "%d.%m.%Y %H:%M")
     except ValueError:
         await message.answer("❌ Неверный формат даты. Используйте DD.MM.YYYY HH:mm")
+        return
+
+    if pairs_dt <= join_dt:
+        await message.answer("❌ Время публикации пар должно быть позже времени открытия регистрации.")
         return
 
     changes = {"join_start": join_str}
