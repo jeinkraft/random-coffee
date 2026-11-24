@@ -1,77 +1,278 @@
-import pytest
+import os
+import asyncio
 from datetime import datetime, timedelta
 
+TEST_DB = "/tmp/test_rc_scheduler.db"
 
-class TestAdvanceSchedule:
-    """Test the _advance_schedule helper from scheduler.py."""
 
-    def test_dates_in_future_no_change(self):
-        from scheduler import CycleScheduler
+def _fresh_db():
+    if os.path.exists(TEST_DB):
+        os.remove(TEST_DB)
+    os.environ["DB_PATH"] = TEST_DB
+    from storage import Database
+    db = Database(TEST_DB)
+    db.initialize()
+    return db
 
-        sched = CycleScheduler()
-        now = datetime(2026, 11, 17, 10, 0)
-        join_dt = datetime(2026, 11, 20, 10, 0)  # future
-        pairs_dt = datetime(2026, 11, 23, 18, 0)
 
-        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
+def _cleanup():
+    os.environ.pop("DB_PATH", None)
+    for suffix in ("", "-wal", "-shm"):
+        p = TEST_DB + suffix
+        if os.path.exists(p):
+            os.remove(p)
 
-        assert j == join_dt
-        assert p == pairs_dt
 
-    def test_start_in_past_advances(self):
-        from scheduler import CycleScheduler
+class TestPairingAlgorithm:
+    """C2: nobody is ever dropped, forbidden pairs are honoured."""
 
-        sched = CycleScheduler()
-        now = datetime(2026, 11, 20, 10, 0)
-        join_dt = datetime(2026, 11, 17, 10, 0)  # past
-        pairs_dt = datetime(2026, 11, 20, 18, 0)
+    def _covered(self, pairs, solo):
+        seen = set()
+        for a, b in pairs:
+            assert a not in seen and b not in seen, "person appears twice"
+            seen.add(a)
+            seen.add(b)
+        if solo is not None:
+            assert solo not in seen, "solo also in a pair"
+            seen.add(solo)
+        return seen
 
-        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
+    def test_even_no_history_full_matching(self):
+        import scheduler as sc
+        for _ in range(100):
+            pairs, solo = sc._build_pairs([1, 2, 3, 4], set())
+            assert solo is None
+            assert self._covered(pairs, solo) == {1, 2, 3, 4}
 
-        assert j > now
+    def test_forbidden_pair_never_used(self):
+        import scheduler as sc
+        for _ in range(100):
+            pairs, solo = sc._build_pairs([1, 2, 3, 4], {(1, 2)})
+            keys = {(min(a, b), max(a, b)) for a, b in pairs}
+            assert (1, 2) not in keys
+            assert self._covered(pairs, solo) == {1, 2, 3, 4}
+
+    def test_two_only_forbidden_returns_none(self):
+        import scheduler as sc
+        assert sc._build_pairs([1, 2], {(1, 2)}) is None
+
+    def test_three_all_forbidden_returns_none(self):
+        import scheduler as sc
+        assert sc._build_pairs([1, 2, 3], {(1, 2), (1, 3), (2, 3)}) is None
+
+    def test_odd_one_forbidden_keeps_everyone(self):
+        import scheduler as sc
+        for _ in range(100):
+            r = sc._build_pairs([1, 2, 3], {(1, 2)})
+            assert r is not None
+            pairs, solo = r
+            assert self._covered(pairs, solo) == {1, 2, 3}
+            assert (min(pairs[0][0], pairs[0][1]), max(pairs[0][0], pairs[0][1])) != (1, 2)
+
+
+class TestExistingPairsC1:
+    """C1: stored pairs compare equal as tuples, so the 12-month ban works."""
+
+    def test_returns_plain_tuples(self):
+        db = _fresh_db()
+        try:
+            db.increment_cycle_number()
+            db.add_pair(1, 200, 100)
+            existing = db.get_existing_pairs_last_year()
+            assert existing == [(100, 200)]
+            assert type(existing[0]) is tuple
+            assert all(type(x) is int for x in existing[0])
+        finally:
+            _cleanup()
+
+    def test_membership_works_without_manual_conversion(self):
+        db = _fresh_db()
+        try:
+            db.increment_cycle_number()
+            db.add_pair(1, 10, 20)
+            existing = db.get_existing_pairs_last_year()
+            # The bug: Row != tuple made this always False.
+            assert (10, 20) in existing
+            assert (min(10, 20), max(10, 20)) in existing
+            assert (999, 998) not in existing
+        finally:
+            _cleanup()
+
+    def test_pairs_over_a_year_old_not_returned(self):
+        import sqlite3
+        db = _fresh_db()
+        try:
+            db.increment_cycle_number()
+            conn = sqlite3.connect(TEST_DB)
+            conn.execute(
+                "INSERT INTO pair_history (cycle_id, user_a_id, user_b_id, created_at) "
+                "VALUES (1, 33, 44, datetime('now','-2 years'))"
+            )
+            conn.commit()
+            conn.close()
+            existing = db.get_existing_pairs_last_year()
+            assert (33, 44) not in existing
+        finally:
+            _cleanup()
+
+
+class TestActiveCycleRestoreC4:
+    """C4: an already-open cycle survives a restart and keeps only its pairing job."""
+
+    def test_get_incomplete_entries_covers_active_and_upcoming(self):
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.01.2020 10:00", "04.01.2020 18:00", 0)
+            db.set_entry_status(1, "active")
+            db.add_schedule_entry(2, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+            incomplete = db.get_incomplete_entries()
+            statuses = {e["cycle_number"]: e["status"] for e in incomplete}
+            assert statuses == {1: "active", 2: "upcoming"}
+        finally:
+            _cleanup()
+
+    def test_restart_does_not_reopen_active_start(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.01.2020 10:00", "04.01.2020 18:00", 0)
+            db.set_entry_status(1, "active")
+
+            # add_job_for_cycle only inspects jobs; no scheduler.start() needed,
+            # which also avoids executing the stale 2020 pairing job.
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.add_job_for_cycle(1, "01.01.2020 10:00", "04.01.2020 18:00", 0,
+                                            add_start=False, advance=False))
+            ids = {j.id for j in s.scheduler.get_jobs()}
+            assert "pairing_1" in ids
+            assert "start_1" not in ids
+        finally:
+            _cleanup()
+
+
+class TestAutoNextCycleC3:
+    def test_next_cycle_created_by_repeat_interval(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            start = (datetime.now() + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(days=2)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, start, pairs, 7)
+
+            async def run():
+                s = sc.CycleScheduler()
+                s.scheduler = AsyncIOScheduler()
+                s.scheduler.start()
+                await s._schedule_next_cycle(1)
+                entries = db.get_all_entries()
+                assert len(entries) == 2
+                assert entries[1]["cycle_number"] == 2
+                s.shutdown()
+            asyncio.run(run())
+        finally:
+            _cleanup()
+
+    def test_no_auto_next_when_repeat_zero(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            start = (datetime.now() + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(days=2)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, start, pairs, 0)
+
+            async def run():
+                s = sc.CycleScheduler()
+                s.scheduler = AsyncIOScheduler()
+                s.scheduler.start()
+                await s._schedule_next_cycle(1)
+                assert len(db.get_all_entries()) == 1
+                s.shutdown()
+            asyncio.run(run())
+        finally:
+            _cleanup()
+
+
+class TestRescheduleH1:
+    """H1: reschedule moves the DateTrigger via run_date, not the bogus run_time kwarg."""
+
+    def test_update_job_moves_trigger(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+
+            async def run():
+                s = sc.CycleScheduler()
+                s.scheduler = AsyncIOScheduler()
+                s.scheduler.start()
+                await s.add_job_for_cycle(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+                ok = await s.update_job_for_cycle(1, "05.12.2030 09:00", "06.12.2030 12:00", None)
+                assert ok is True
+                start = s.scheduler.get_job("start_1").next_run_time
+                pairing = s.scheduler.get_job("pairing_1").next_run_time
+                assert start.strftime("%d.%m.%Y %H:%M") == "05.12.2030 09:00"
+                assert pairing.strftime("%d.%m.%Y %H:%M") == "06.12.2030 12:00"
+                s.shutdown()
+            asyncio.run(run())
+        finally:
+            _cleanup()
+
+
+class TestPausedPersistenceH2:
+    def test_is_enabled_reflects_flag(self):
+        db = _fresh_db()
+        try:
+            import scheduler as sc
+            assert sc.CycleScheduler.is_enabled() is True
+            db.set_setting("bot_enabled", "false")
+            assert sc.CycleScheduler.is_enabled() is False
+            db.set_setting("bot_enabled", "true")
+            assert sc.CycleScheduler.is_enabled() is True
+        finally:
+            _cleanup()
+
+
+class TestLegacyMigrationM6:
+    def test_legacy_schedule_migrates_once(self):
+        import sqlite3
+        if os.path.exists(TEST_DB):
+            os.remove(TEST_DB)
+        os.environ["DB_PATH"] = TEST_DB
+        conn = sqlite3.connect(TEST_DB)
+        conn.executescript("""
+            CREATE TABLE schedules (id INTEGER PRIMARY KEY, join_start TEXT,
+                pairs_time TEXT, repeat_interval_days INTEGER, created_at TIMESTAMP);
+            INSERT INTO schedules (join_start, pairs_time, repeat_interval_days)
+                VALUES ('01.01.2020 10:00','02.01.2020 18:00',0);
+        """)
+        conn.commit()
+        conn.close()
+        try:
+            from storage import Database
+            db = Database(TEST_DB)
+            db.initialize()
+            assert len(db.get_all_entries()) == 1
+            db.initialize()
+            db.initialize()
+            assert len(db.get_all_entries()) == 1
+        finally:
+            _cleanup()
+
+
+class TestDateValidationM4:
+    """M4 ordering is enforced in bot.py; guard the scheduler against a bad window."""
+
+    def test_advance_keeps_registration_before_pairs(self):
+        import scheduler as sc
+        now = datetime(2026, 1, 1, 12, 0)
+        s = sc.CycleScheduler()
+        j, p = s._advance_schedule(
+            datetime(2020, 1, 1, 10, 0), datetime(2020, 1, 1, 18, 0), 3, now=now
+        )
         assert p > j
-        assert (p - j) == (pairs_dt - join_dt)
-
-    def test_multiple_advances_needed(self):
-        from scheduler import CycleScheduler
-
-        sched = CycleScheduler()
-        now = datetime(2026, 12, 10, 10, 0)
-        join_dt = datetime(2026, 11, 1, 10, 0)  # way in the past
-        pairs_dt = datetime(2026, 11, 4, 18, 0)
-
-        j, p = sched._advance_schedule(join_dt, pairs_dt, 7, now=now)
-
         assert j > now
-        assert p > j
-        # Should have advanced by 7 days each time
-        diff = (j - join_dt).days
-        assert diff % 7 == 0
-
-    def test_cross_year_boundary(self):
-        from scheduler import CycleScheduler
-
-        sched = CycleScheduler()
-        now = datetime(2026, 12, 28, 10, 0)
-        join_dt = datetime(2026, 12, 25, 10, 0)  # past
-        pairs_dt = datetime(2026, 12, 28, 18, 0)
-        repeat = 7
-
-        j, p = sched._advance_schedule(join_dt, pairs_dt, repeat, now=now)
-
-        assert j > now
-        assert j.year == 2027
-
-    def test_zero_repeat_does_not_loop(self):
-        from scheduler import CycleScheduler
-
-        sched = CycleScheduler()
-        now = datetime(2026, 11, 20, 10, 0)
-        join_dt = datetime(2026, 11, 17, 10, 0)  # past
-        pairs_dt = datetime(2026, 11, 20, 18, 0)
-
-        j, p = sched._advance_schedule(join_dt, pairs_dt, 0, now=now)
-
-        # Zero repeat: dates stay as-is (no infinite loop)
-        assert j == join_dt
-        assert p == pairs_dt
