@@ -501,25 +501,10 @@ class Database:
         finally:
             conn.close()
 
-    def cleanup_inactive_users(self):
-        conn = self._get_connection()
-        try:
-            conn.execute("""
-                DELETE FROM cycle_participants
-                WHERE telegram_user_id NOT IN (
-                    SELECT DISTINCT telegram_user_id FROM cycle_participants
-                    INNER JOIN cycles ON cycle_participants.cycle_id = cycles.id
-                    WHERE cycles.started_at >= datetime('now', '-1 year')
-                )
-                AND telegram_user_id NOT IN (
-                    SELECT DISTINCT user_a_id FROM pair_history WHERE created_at >= datetime('now', '-1 year')
-                    UNION
-                    SELECT DISTINCT user_b_id FROM pair_history WHERE created_at >= datetime('now', '-1 year')
-                )
-            """)
-            conn.commit()
-        finally:
-            conn.close()
+    # NOTE: cleanup_inactive_users was removed. It used to delete rows from
+    # cycle_participants older than a year, which emptied /my-history.
+    # The 12-month window is kept only for the pair ban (cleanup_old_pairs).
+    # See QA-REPORT.md M7 and docs/requirements.md FR-4 vs FR-5.
 
     # ---- USER HISTORY ----
 

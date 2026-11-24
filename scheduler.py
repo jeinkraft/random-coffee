@@ -191,7 +191,6 @@ class CycleScheduler:
             db.set_entry_status(cycle_number, "completed")
             db.set_cycle_status(cycle_number, "completed")
             db.cleanup_old_pairs()
-            db.cleanup_inactive_users()
             return
 
         existing_pairs = db.get_existing_pairs_last_year()
@@ -272,7 +271,6 @@ class CycleScheduler:
             db.set_start_message_id(cycle_number, None)
 
         db.cleanup_old_pairs()
-        db.cleanup_inactive_users()
 
     async def _schedule_next_cycle(self, cycle_number: int):
         """After publishing a cycle, create the next recurring cycle based on
