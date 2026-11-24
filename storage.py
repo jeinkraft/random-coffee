@@ -1,8 +1,20 @@
 import sqlite3
 import os
+from datetime import datetime
 
 
 DB_PATH = os.environ.get("DB_PATH", "bot_data/bot.db")
+
+
+def _parse_dt_storage(s: str) -> datetime:
+    """Parse a stored schedule datetime (DD.MM.YYYY HH:mm or legacy YYYY-MM-DD)."""
+    s = (s or "").strip()
+    for fmt in ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported datetime format: {s!r}")
 
 
 class Database:
@@ -43,6 +55,8 @@ class Database:
                     join_start TEXT NOT NULL,
                     pairs_time TEXT NOT NULL,
                     repeat_interval_days INTEGER DEFAULT 7,
+                    series_id INTEGER,
+                    series_enabled INTEGER DEFAULT 1,
                     status TEXT DEFAULT 'upcoming'
                         CHECK (status IN ('upcoming', 'active', 'published', 'completed'))
                 );
@@ -84,6 +98,16 @@ class Database:
                     value TEXT
                 );
             """)
+
+            # Add series columns to pre-existing schedule_entries tables.
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(schedule_entries)").fetchall()}
+                if "series_id" not in cols:
+                    conn.execute("ALTER TABLE schedule_entries ADD COLUMN series_id INTEGER")
+                if "series_enabled" not in cols:
+                    conn.execute("ALTER TABLE schedule_entries ADD COLUMN series_enabled INTEGER DEFAULT 1")
+            except Exception:
+                pass
 
             # Migrate old single-row schedule → first entry in schedule_entries.
             # Run once: without a guard, every initialize() (and the restart
@@ -142,14 +166,23 @@ class Database:
         finally:
             conn.close()
 
-    def add_schedule_entry(self, cycle_number: int, join_start: str, pairs_time: str, repeat_interval_days: int = 7) -> bool:
-        """Add a new schedule entry (next cycle)."""
+    def add_schedule_entry(self, cycle_number: int, join_start: str, pairs_time: str, repeat_interval_days: int = 7, series_id: int | None = None, series_enabled: int = 1) -> bool:
+        """Add a new schedule entry (next cycle).
+
+        A repeating cycle sets series_id (its own cycle_number) and
+        repeat_interval_days>0; a single cycle has repeat_interval_days=0 and no
+        series_id. A cycle belongs to a series (and is auto-extended on publish)
+        only while series_enabled is 1.
+        """
         conn = self._get_connection()
         try:
+            if series_id is None and repeat_interval_days and repeat_interval_days > 0:
+                # A repeating cycle is the root of its own series.
+                series_id = cycle_number
             conn.execute(
-                """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, status)
-                   VALUES (?, ?, ?, ?, 'upcoming')""",
-                (cycle_number, join_start, pairs_time, repeat_interval_days),
+                """INSERT INTO schedule_entries (cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled, status)
+                   VALUES (?, ?, ?, ?, ?, ?, 'upcoming')""",
+                (cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled),
             )
             conn.commit()
             return True
@@ -242,6 +275,111 @@ class Database:
             ]
         finally:
             conn.close()
+
+    def get_future_entries(self) -> list[dict]:
+        """Upcoming + active entries only (what /list-schedule should show)."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled, status "
+                "FROM schedule_entries WHERE status IN ('upcoming','active') ORDER BY cycle_number"
+            )
+            rows = cursor.fetchall()
+            return [
+                {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                 "repeat_interval_days": r[3], "series_id": r[4], "series_enabled": r[5], "status": r[6]}
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def get_completed_entries(self) -> list[dict]:
+        """Published + completed entries (what /completed should show)."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled, status "
+                "FROM schedule_entries WHERE status IN ('published','completed') ORDER BY cycle_number DESC"
+            )
+            rows = cursor.fetchall()
+            return [
+                {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                 "repeat_interval_days": r[3], "series_id": r[4], "series_enabled": r[5], "status": r[6]}
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def get_entry(self, cycle_number: int) -> dict | None:
+        conn = self._get_connection()
+        try:
+            r = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled, status "
+                "FROM schedule_entries WHERE cycle_number=?", (cycle_number,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if not r:
+            return None
+        return {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+                "repeat_interval_days": r[3], "series_id": r[4], "series_enabled": r[5], "status": r[6]}
+
+    def get_series_entries(self, series_id: int) -> list[dict]:
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, repeat_interval_days, series_id, series_enabled, status "
+                "FROM schedule_entries WHERE series_id=? ORDER BY cycle_number", (series_id,)
+            )
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
+        return [
+            {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2],
+             "repeat_interval_days": r[3], "series_id": r[4], "series_enabled": r[5], "status": r[6]}
+            for r in rows
+        ]
+
+    def disable_series(self, series_id: int) -> int:
+        """Stop a repeating series: turn off auto-extend for the whole series so
+        the next publish will not roll a further cycle. Does NOT delete history,
+        pair_history or participants. Returns the number of entries updated."""
+        conn = self._get_connection()
+        try:
+            cur = conn.execute(
+                "UPDATE schedule_entries SET series_enabled=0 WHERE series_id=?",
+                (series_id,),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+    def has_time_overlap(self, join_dt, pairs_dt, exclude_cycle_number: int | None = None) -> dict | None:
+        """Return the entry whose [join_start, pairs_time] window overlaps the
+        given window, or None. Only upcoming/active entries can block; a cycle
+        that already published/completed does not overlap (and its history is
+        untouched)."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.execute(
+                "SELECT cycle_number, join_start, pairs_time, status "
+                "FROM schedule_entries WHERE status IN ('upcoming','active')"
+            )
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
+        for r in rows:
+            if exclude_cycle_number is not None and r[0] == exclude_cycle_number:
+                continue
+            try:
+                o_join = _parse_dt_storage(r[1])
+                o_pairs = _parse_dt_storage(r[2])
+            except ValueError:
+                continue
+            if join_dt < o_pairs and pairs_dt > o_join:
+                return {"cycle_number": r[0], "join_start": r[1], "pairs_time": r[2], "status": r[3]}
+        return None
 
     def set_entry_status(self, cycle_number: int, status: str):
         """Change entry status (upcoming → active → published/completed)."""
