@@ -394,7 +394,20 @@ async def cmd_delete_schedule(message: types.Message):
     if sched and sched.scheduler and sched.scheduler.running:
         await sched.remove_job_for_cycle(cycle_num)
 
-    await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания.")
+    # Закрываем цикл и убираем висящий опрос с кнопкой «Участвую!».
+    cycle = db.get_cycle_with_message_id(cycle_num)
+    if cycle:
+        if cycle.get("start_message_id"):
+            try:
+                await get_bot_instance().delete_message(
+                    chat_id=CHAT_ID, message_id=cycle["start_message_id"]
+                )
+            except Exception as e:
+                print(f"[BOT] Failed to delete start poll for cycle #{cycle_num}: {e}")
+            db.set_start_message_id(cycle_num, None)
+        db.set_cycle_status(cycle_num, "completed")
+
+    await message.answer(f"✅ Цикл #{cycle_num} удалён из расписания, опрос закрыт.")
 
 
 
