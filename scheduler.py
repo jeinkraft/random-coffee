@@ -38,6 +38,62 @@ def _parse_dt(s: str) -> datetime:
     raise ValueError(f"Unsupported datetime format: {s!r}")
 
 
+def _missed_job_context(db, job_id: str):
+    """Split a job id like 'start_5' / 'pairing_5' and fetch that cycle's
+    schedule entry. Returns (entry, cycle_number, kind)."""
+    kind, _, num_str = job_id.partition("_")
+    cycle_num = int(num_str) if num_str.isdigit() else None
+    entry = db.get_entry(cycle_num) if cycle_num is not None else None
+    return entry, cycle_num, kind
+
+
+def _missed_alert_text(job_id: str, kind: str, cycle_num, entry, window: str) -> str:
+    """Human-readable missed-job alert: what didn't happen, when it was due,
+    what 'pairing' means, and concrete next steps with exact commands."""
+    when_line = ""
+    if cycle_num is not None and entry:
+        key = "join_start" if kind == "start" else "pairs_time"
+        when_line = f"Запланировано на {entry.get(key)}, статус цикла сейчас: {entry.get('status')}."
+
+    if kind == "start":
+        what = (
+            f"бот не открыл вовремя регистрацию цикла #{cycle_num}: в чат не вышел "
+            f"опрос с кнопкой «Участвую!», по которой участники записываются в цикл."
+        )
+    elif kind == "pairing":
+        what = (
+            f"бот не свёл и не опубликовал вовремя пары цикла #{cycle_num}. "
+            f"«Pairing» (сведение в пары) — момент, когда бот собирает всех "
+            f"записавшихся участников и раздаёт их по парам."
+        )
+    else:
+        what = f"запланированное действие «{job_id}»."
+
+    lines = [
+        "⚠️ Планировщик пропустил срабатывание",
+        "",
+        f"Что не случилось: {what}",
+    ]
+    if when_line:
+        lines.append(when_line)
+    lines.append(f"Опоздание: {window}.")
+    lines.append("")
+    if cycle_num is not None:
+        lines += [
+            "Что можно сделать:",
+            "• /list-schedule — посмотреть всё текущее расписание;",
+            f"• /update {cycle_num} <дата и время регистрации> <дата и время пар> — "
+            f"перенести цикл на новое время;",
+            f"• /delete {cycle_num} — удалить цикл, если он больше не нужен.",
+        ]
+    else:
+        lines.append(
+            "Что можно сделать: /list-schedule — проверить расписание и при "
+            "необходимости пересоздать цикл через /schedule."
+        )
+    return "\n".join(lines)
+
+
 def _perfect_matching(ids, forbidden):
     """Return a list of (a, b) id-pairs covering every id exactly once,
     avoiding any pair present in `forbidden`. Returns None if impossible.
@@ -818,11 +874,16 @@ class CycleScheduler:
         async def notify():
             try:
                 from bot import CHAT_ID, get_bot_instance, _get_admin_ids
+                from storage import Database
                 bot = get_bot_instance()
                 admin_ids = await _get_admin_ids(bot)
                 if bot.id in admin_ids:
                     admin_ids = {i for i in admin_ids if i != bot.id}
-                text = f"⚠️ Сработывание `{job_id}` было пропущено ({window}). Проверьте планировщик."
+
+                db = Database()
+                entry, cycle_num, kind = _missed_job_context(db, job_id)
+                text = _missed_alert_text(job_id, kind, cycle_num, entry, window)
+
                 for admin_id in admin_ids:
                     try:
                         await bot.send_message(chat_id=admin_id, text=text)

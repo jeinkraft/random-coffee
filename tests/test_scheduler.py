@@ -487,3 +487,31 @@ class TestClosedCycleGuard:
             assert "pairing_1" not in {j.id for j in s.scheduler.get_jobs()}
         finally:
             _cleanup()
+
+
+class TestMissedJobAlert:
+    """The missed-job DM must explain what failed, what 'pairing' means, and
+    give concrete recovery commands with the right cycle number."""
+
+    def test_pairing_alert_names_cycle_and_explains_pairing(self):
+        import scheduler as sc
+        entry = {"cycle_number": 2, "join_start": "25.11.2026 10:00",
+                 "pairs_time": "25.11.2026 18:00", "status": "active"}
+        text = sc._missed_alert_text("pairing_2", "pairing", 2, entry, "просрочено на 5 ч")
+        assert "пары цикла #2" in text
+        assert "Pairing" in text and "сведение в пары" in text
+        assert "/update 2" in text and "/delete 2" in text
+        assert "25.11.2026 18:00" in text
+
+    def test_start_alert_names_poll_button(self):
+        import scheduler as sc
+        entry = {"cycle_number": 7, "join_start": "01.12.2026 10:00",
+                 "pairs_time": "01.12.2026 18:00", "status": "upcoming"}
+        text = sc._missed_alert_text("start_7", "start", 7, entry, "просрочено на 1 ч")
+        assert "опрос" in text and "Участвую" in text
+        assert "/update 7" in text and "/delete 7" in text
+
+    def test_unknown_job_falls_back_to_schedule(self):
+        import scheduler as sc
+        text = sc._missed_alert_text("weird", "weird", None, None, "??")
+        assert "/list-schedule" in text
