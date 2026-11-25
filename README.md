@@ -82,6 +82,67 @@ docker compose down
 
 ---
 
+## Автозапуск 24/7 (macOS, без Docker)
+
+Если бот должен работать постоянно на маке (не в терминале и не в сессии
+разработки), используйте `launchd` — системный супервизор перезапустит бота
+после падения, перезагрузки и выхода из системы. Готовый манифест лежит в
+[`deploy/ai.randomcaffee.bot.plist`](deploy/ai.randomcaffee.bot.plist).
+
+1. Скопируйте манифест в папку агентов пользователя (имя пути совпадает, иначе
+   `launchd` не найдёт бота):
+
+   ```bash
+   cp deploy/ai.randomcaffee.bot.plist ~/Library/LaunchAgents/
+   ```
+
+2. В манифесте при необходимости поправьте пути: `WorkingDirectory`,
+   абсолютный путь к `python3` в `ProgramArguments` и пути логов в
+   `StandardOutPath`/`StandardErrorPath` (по умолчанию пишутся в `bot_data/`).
+
+3. Загрузите агента (UID подставляется автоматически):
+
+   ```bash
+   UID=$(id -u)
+   launchctl bootstrap gui/$UID ~/Library/LaunchAgents/ai.randomcaffee.bot.plist
+   ```
+
+   `RunAtLoad` запускает бота сразу, `KeepAlive` перезапускает его при любом
+   выходе или краше (интервал между рестартами — `ThrottleInterval`, 15 сек,
+   чтобы не устроить «flap storm»).
+
+4. Проверьте состояние:
+
+   ```bash
+   launchctl print gui/$(id -u)/ai.randomcaffee.bot | grep -E "state|pid|runs"
+   tail -f bot_data/bot.out.log bot_data/bot.err.log
+   ```
+
+### Повседневное управление
+
+- **Перезапустить после изменения кода:**
+
+  ```bash
+  UID=$(id -u)
+  launchctl kickstart -k gui/$UID/ai.randomcaffee.bot
+  ```
+
+- **Полностью остановить** (например на время отладки в терминале — иначе
+  два экземпляра не сойдутся из-за flock-замка в `.bot.pid`):
+
+  ```bash
+  launchctl bootout gui/$(id -u)/ai.randomcaffee.bot
+  ```
+
+- **Убрать автозагрузку:** тот же `bootout` снимает агента до разлогина; чтобы
+  не грузился после перезагрузки — удалите plist из `~/Library/LaunchAgents/`.
+
+> Не запускайте бота вручную через `python3 main.py`, пока агент активен:
+> второй экземпляр увидит занятый `.bot.pid` и выйдет с сообщением
+> «Another bot instance is already running».
+
+---
+
 ## Команды
 
 ### Как определить, кто ты
@@ -222,6 +283,8 @@ docker compose down
 ├── docker-compose.yml    # ← настройка Docker
 ├── Dockerfile            # ← как собрать бота
 ├── setup.sh              # ← скрипт для запуска
+├── deploy/
+│   └── ai.randomcaffee.bot.plist  # ← LaunchAgent для автозапуска 24/7 (macOS)
 ├── main.py               # ← точка входа
 ├── bot.py                # ← логика Telegram-бота
 ├── scheduler.py          # ← планировщик циклов
