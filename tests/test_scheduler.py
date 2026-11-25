@@ -441,3 +441,49 @@ class TestEarlyFireGuard:
             assert db.get_entry(1)["status"] == "completed"
         finally:
             _cleanup()
+
+
+class TestClosedCycleGuard:
+    """A late-firing job (misfire grace / restart) must never re-open or
+    re-publish a cycle that already published/completed. The cycle #2 incident
+    was schedule_entries.status reverting to 'active' after a stale start job."""
+
+    def test_send_start_message_skips_published(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+            db.create_cycle(1, "01.12.2030 10:00", "04.12.2030 18:00")
+            db.set_cycle_status(1, "published")
+            db.set_entry_status(1, "published")
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.send_start_message(1))
+
+            # Not resurrected: entry stays published, no start job created.
+            assert db.get_entry(1)["status"] == "published"
+            assert "start_1" not in {j.id for j in s.scheduler.get_jobs()}
+        finally:
+            _cleanup()
+
+    def test_execute_pairing_skips_completed(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+            db.create_cycle(1, "01.12.2030 10:00", "04.12.2030 18:00")
+            db.set_cycle_status(1, "completed")
+            db.set_entry_status(1, "completed")
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.execute_pairing(1))
+
+            # Not re-published: entry stays completed, no pairing job created.
+            assert db.get_entry(1)["status"] == "completed"
+            assert "pairing_1" not in {j.id for j in s.scheduler.get_jobs()}
+        finally:
+            _cleanup()

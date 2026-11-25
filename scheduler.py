@@ -136,6 +136,16 @@ class CycleScheduler:
 
         db = Database()
 
+        # A late-firing start job (misfire grace) must never re-open a cycle
+        # that already published or completed — that desynchronised
+        # schedule_entries.status from cycles.status for cycle #2.
+        row = db._get_cycle_by_number(cycle_number)
+        if row and row.get("status") in ("published", "completed"):
+            print(f"[SCHEDULER] Skipping start poll for cycle #{cycle_number}: already {row['status']}")
+            audit_log("poll_skipped_closed", cycle=cycle_number, status=row["status"])
+            db.set_entry_status(cycle_number, row["status"])
+            return
+
         # Hard guard: never publish a poll before its scheduled join_start.
         # APScheduler fires a past-dated DateTrigger immediately (within
         # misfire_grace_time), so a stale/re-added start job can otherwise
@@ -201,6 +211,15 @@ class CycleScheduler:
         from storage import Database
 
         db = Database()
+
+        # A late-firing pairing job must never re-publish an already closed
+        # cycle (duplicate pair messages) or resurrect a completed one.
+        row = db._get_cycle_by_number(cycle_number)
+        if row and row.get("status") in ("published", "completed"):
+            print(f"[SCHEDULER] Skipping pairing for cycle #{cycle_number}: already {row['status']}")
+            audit_log("pairing_skipped_closed", cycle=cycle_number, status=row["status"])
+            db.set_entry_status(cycle_number, row["status"])
+            return
 
         # Hard guard: never close a cycle / form pairs before its scheduled
         # pairs_time. A past-dated DateTrigger fires immediately within
@@ -801,6 +820,8 @@ class CycleScheduler:
                 from bot import CHAT_ID, get_bot_instance, _get_admin_ids
                 bot = get_bot_instance()
                 admin_ids = await _get_admin_ids(bot)
+                if bot.id in admin_ids:
+                    admin_ids = {i for i in admin_ids if i != bot.id}
                 text = f"⚠️ Сработывание `{job_id}` было пропущено ({window}). Проверьте планировщик."
                 for admin_id in admin_ids:
                     try:
