@@ -186,7 +186,7 @@ class CycleScheduler:
         self.scheduler = None
 
     async def send_start_message(self, cycle_number: int):
-        from bot import CHAT_ID, get_bot_instance
+        from bot import CHAT_ID, get_bot_instance, chat_kwargs
         from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
         from storage import Database
 
@@ -255,7 +255,7 @@ class CycleScheduler:
         ])
         text = f"🎲 *Random Coffee #{cycle_number}* — новый цикл!\n\nХочешь участвовать? Жми кнопку 👇\n\nНажимая кнопку, вы соглашаетесь на публикацию вашего @username в чате"
         try:
-            msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb)
+            msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb, **chat_kwargs())
             db.set_start_message_id(cycle_number, msg.message_id)
             db.set_entry_status(cycle_number, "active")
             audit_log("poll_published", cycle=cycle_number, message_id=msg.message_id, join_start=entry.get("join_start") if entry else None)
@@ -263,7 +263,7 @@ class CycleScheduler:
             print(f"[SCHEDULER] Error sending start message: {e}")
 
     async def execute_pairing(self, cycle_number: int):
-        from bot import CHAT_ID, get_bot_instance
+        from bot import CHAT_ID, get_bot_instance, chat_kwargs
         from storage import Database
 
         db = Database()
@@ -316,7 +316,7 @@ class CycleScheduler:
             else:
                 text = "К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
             try:
-                await get_bot_instance().send_message(chat_id=CHAT_ID, text=text)
+                await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, **chat_kwargs())
             except Exception as e:
                 print(f"[SCHEDULER] Error notifying empty cycle #{cycle_number}: {e}")
             db.set_entry_status(cycle_number, "completed")
@@ -383,7 +383,7 @@ class CycleScheduler:
             for parse_mode in ("Markdown", None):
                 try:
                     await get_bot_instance().send_message(
-                        chat_id=CHAT_ID, text=text, parse_mode=parse_mode
+                        chat_id=CHAT_ID, text=text, parse_mode=parse_mode, **chat_kwargs()
                     )
                     return True
                 except Exception as e:

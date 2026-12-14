@@ -9,6 +9,7 @@ from storage import Database
 
 
 CHAT_ID: int | str = 0
+MESSAGE_THREAD_ID: int | None = None
 _bot: Bot | None = None
 ALLOWED_USER_IDS: set[int] = set()
 dp = Dispatcher()
@@ -148,8 +149,16 @@ class IsAdminPrivate(BaseFilter):
 
 
 def setup(bot_token: str, chat_id: str):
-    global CHAT_ID, _bot, ALLOWED_USER_IDS
+    global CHAT_ID, _bot, ALLOWED_USER_IDS, MESSAGE_THREAD_ID
     chat_id = (chat_id or "").strip()
+
+    # In forum supergroups, posts to the (often closed) General topic fail with
+    # TOPIC_CLOSED. When MESSAGE_THREAD_ID is set, all club messages go to that
+    # topic instead of General.
+    raw_thread = (os.getenv("MESSAGE_THREAD_ID", "") or "").strip()
+    MESSAGE_THREAD_ID = int(raw_thread) if raw_thread.lstrip("-").isdigit() else None
+    if MESSAGE_THREAD_ID:
+        print(f"OK MESSAGE_THREAD_ID: posting to topic {MESSAGE_THREAD_ID}")
 
     from aiogram.client.session.aiohttp import AiohttpSession
     _bot = Bot(token=bot_token, session=AiohttpSession())
@@ -205,6 +214,13 @@ def get_bot_instance() -> Bot:
     if _bot is None:
         raise RuntimeError("Bot not initialized. Call setup() first.")
     return _bot
+
+
+def chat_kwargs() -> dict:
+    """Extra kwargs for send_message into the club chat. When MESSAGE_THREAD_ID
+    is set (forum supergroup), routes all posts to that topic — otherwise
+    they'd land in General which is often closed (TOPIC_CLOSED)."""
+    return {"message_thread_id": MESSAGE_THREAD_ID} if MESSAGE_THREAD_ID else {}
 
 
 def make_inline_button(joined: bool, cycle_number: int) -> InlineKeyboardMarkup:
