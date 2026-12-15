@@ -1,6 +1,7 @@
 import sqlite3
 import os
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
 
 
 DB_PATH = os.environ.get("DB_PATH", "bot_data/bot.db")
@@ -97,6 +98,17 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_publish (
+                    cycle_number INTEGER PRIMARY KEY,
+                    chunks_json TEXT NOT NULL,
+                    pairs_json TEXT NOT NULL,
+                    next_chunk INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'pairs'
+                );
             """)
 
             # Add series columns to pre-existing schedule_entries tables.
@@ -106,6 +118,14 @@ class Database:
                     conn.execute("ALTER TABLE schedule_entries ADD COLUMN series_id INTEGER")
                 if "series_enabled" not in cols:
                     conn.execute("ALTER TABLE schedule_entries ADD COLUMN series_enabled INTEGER DEFAULT 1")
+            except Exception:
+                pass
+
+            # Add kind column to pre-existing pending_publish tables.
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_publish)").fetchall()}
+                if cols and "kind" not in cols:
+                    conn.execute("ALTER TABLE pending_publish ADD COLUMN kind TEXT NOT NULL DEFAULT 'pairs'")
             except Exception:
                 pass
 
@@ -632,6 +652,72 @@ class Database:
         conn = self._get_connection()
         try:
             conn.execute("DELETE FROM pair_history WHERE created_at < datetime('now', '-1 year')")
+            conn.commit()
+        finally:
+            conn.close()
+
+    # ---- PENDING PAIRS PUBLISH (survives restarts / long network outages) ----
+    # A pairing whose summary could not be published (network down) is stored
+    # here with per-chunk progress, so the bot resumes the exact same publish
+    # once connectivity returns — even across process restarts.
+
+    def save_pending_publish(self, cycle_number: int, chunks: list[str], pairs: list,
+                            next_chunk: int = 0, attempts: int = 0, next_retry_in: int = 0,
+                            kind: str = "pairs"):
+        conn = self._get_connection()
+        try:
+            now = datetime.utcnow()
+            conn.execute(
+                """INSERT INTO pending_publish
+                       (cycle_number, chunks_json, pairs_json, next_chunk, attempts, next_retry_at, created_at, kind)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(cycle_number) DO UPDATE SET
+                       chunks_json=excluded.chunks_json,
+                       pairs_json=excluded.pairs_json,
+                       next_chunk=excluded.next_chunk,
+                       attempts=excluded.attempts,
+                       next_retry_at=excluded.next_retry_at,
+                       kind=excluded.kind""",
+                (cycle_number, json.dumps(chunks), json.dumps(pairs), next_chunk, attempts,
+                 (now + timedelta(seconds=next_retry_in)).isoformat(), now.isoformat(), kind),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_pending_publish(self, cycle_number: int) -> dict | None:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT chunks_json, pairs_json, next_chunk, attempts, kind FROM pending_publish WHERE cycle_number=?",
+                (cycle_number,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        return {
+            "chunks": json.loads(row[0]), "pairs": json.loads(row[1]),
+            "next_chunk": row[2], "attempts": row[3], "kind": row[4],
+        }
+
+    def get_due_pending_publishes(self, now: datetime | None = None) -> list[int]:
+        """Cycle numbers whose pending pairs publish is due for another attempt."""
+        cutoff = (now or datetime.utcnow()).isoformat()
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT cycle_number FROM pending_publish WHERE next_retry_at <= ? ORDER BY cycle_number",
+                (cutoff,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [r[0] for r in rows]
+
+    def delete_pending_publish(self, cycle_number: int):
+        conn = self._get_connection()
+        try:
+            conn.execute("DELETE FROM pending_publish WHERE cycle_number=?", (cycle_number,))
             conn.commit()
         finally:
             conn.close()

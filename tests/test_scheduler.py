@@ -424,9 +424,10 @@ class TestEarlyFireGuard:
 
     def test_execute_pairing_proceeds_at_or_after_time(self):
         # A trigger that fires at/after pairs_time must NOT be blocked (otherwise
-        # cycles never close). Zero participants -> <2 branch -> completes, and the
-        # bot send is wrapped in try/except so no real bot is needed.
+        # cycles never close). Zero participants -> <2 branch -> the 'nobody
+        # registered' notice must actually land before the cycle is completed.
         import scheduler as sc
+        import bot as botmod
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
         db = _fresh_db()
         try:
@@ -435,10 +436,117 @@ class TestEarlyFireGuard:
             db.add_schedule_entry(1, past2, past, 0)
             db.set_entry_status(1, "active")
 
+            class _FakeMsg:
+                message_id = 111
+            class _FakeBot:
+                async def send_message(self, *a, **k):
+                    return _FakeMsg()
+                async def delete_message(self, *a, **k):
+                    return True
+            botmod.get_bot_instance = lambda: _FakeBot()
+            botmod.CHAT_ID = -100
+
             s = sc.CycleScheduler()
             s.scheduler = AsyncIOScheduler()
             asyncio.run(s.execute_pairing(1))
             assert db.get_entry(1)["status"] == "completed"
+            assert db.get_pending_publish(1) is None
+        finally:
+            _cleanup()
+
+
+class TestPendingPublishResume:
+    """A pair summary that couldn't be published during a network outage is
+    persisted and resumed (even after a restart) until it lands — only then is
+    the cycle closed. This covers multi-hour outages without duplicate sends."""
+
+    class _FakeBot:
+        def __init__(self, fail_times=0):
+            self.sent = []
+            self.deleted = []
+            self._fail = fail_times
+
+        async def send_message(self, *a, **k):
+            if self._fail > 0:
+                self._fail -= 1
+                raise RuntimeError("network down")
+            self.sent.append(k.get("text"))
+            class _M:
+                message_id = 999
+            return _M()
+
+        async def delete_message(self, *a, **k):
+            self.deleted.append(k.get("message_id"))
+            return True
+
+    def test_notenough_resumes_and_closes_only_after_delivery(self):
+        import scheduler as sc
+        import bot as botmod
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+            db.set_entry_status(1, "active")
+            db.create_cycle(1, "01.12.2030 10:00", "04.12.2030 18:00")
+            db.set_start_message_id(1, 555)
+            # Simulate: pairing computed during an outage, notice still undelivered.
+            db.save_pending_publish(1, ["@x нет пары"], [], kind="notenough")
+
+            # Bot still offline: publishing must not close the cycle.
+            offline = self._FakeBot(fail_times=99)
+            botmod.get_bot_instance = lambda: offline
+            botmod.CHAT_ID = -100
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            # patch in-process retry delays to zero for the offline attempt
+            import asyncio as _a
+            orig_sleep = _a.sleep
+            async def no_sleep(x):
+                return None
+            _a.sleep = no_sleep
+            try:
+                asyncio.run(s._publish_pending(1))
+            finally:
+                _a.sleep = orig_sleep
+            assert db.get_entry(1)["status"] == "active"
+            assert db.get_pending_publish(1) is not None
+
+            # Network back (restart): resume finalizes and closes the cycle.
+            online = self._FakeBot(fail_times=0)
+            botmod.get_bot_instance = lambda: online
+            asyncio.run(s._publish_pending(1))
+            assert db.get_entry(1)["status"] == "completed"
+            assert db.get_pending_publish(1) is None
+            assert online.sent == ["@x нет пары"]
+            assert online.deleted == [555]
+        finally:
+            _cleanup()
+
+    def test_pairs_resume_finalizes_after_delivery(self):
+        import scheduler as sc
+        import bot as botmod
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            db.add_schedule_entry(1, "01.12.2030 10:00", "04.12.2030 18:00", 0)
+            db.set_entry_status(1, "active")
+            db.create_cycle(1, "01.12.2030 10:00", "04.12.2030 18:00")
+            # Simulate: two-chunk summary, first chunk already sent (next_chunk=1).
+            db.save_pending_publish(1, ["chunk0", "chunk1"], [[11, 22]], next_chunk=1)
+
+            online = self._FakeBot(fail_times=0)
+            botmod.get_bot_instance = lambda: online
+            botmod.CHAT_ID = -100
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._publish_pending(1))
+
+            assert db.get_entry(1)["status"] == "published"
+            assert db.get_pending_publish(1) is None
+            # Only the not-yet-sent chunk was delivered (no duplicate of chunk0).
+            assert online.sent == ["chunk1"]
+            pairs = db.get_existing_pairs_last_year()
+            assert (11, 22) in pairs
         finally:
             _cleanup()
 

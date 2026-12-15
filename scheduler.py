@@ -3,6 +3,7 @@ import random
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.events import EVENT_JOB_MISSED
 from datetime import datetime, timedelta
 
@@ -310,6 +311,14 @@ class CycleScheduler:
                 )
                 return
 
+        # A pair summary is already computed and mid-publish (e.g. the pairing
+        # job re-fired after a restart during an outage). Resume it — recomputing
+        # would drop chunk progress and risk duplicate messages.
+        if db.get_pending_publish(cycle_number):
+            audit_log("pairing_resume", cycle=cycle_number)
+            await self._publish_pending(cycle_number)
+            return
+
         participants = db.get_participants(cycle_number)
         audit_log("pairing_start", cycle=cycle_number, participants=len(participants),
                   usernames=",".join(p["username"] for p in participants) or None)
@@ -326,27 +335,11 @@ class CycleScheduler:
                 text = f"{user_tag} нет пары. Напишите этому участнику, если хотите поучаствовать."
             else:
                 text = "К сожалению, никто не зарегистрировался в этом цикле 🥲 Попробуйте позже!"
-            try:
-                await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, **chat_kwargs())
-            except Exception as e:
-                print(f"[SCHEDULER] Error notifying empty cycle #{cycle_number}: {e}")
-            db.set_entry_status(cycle_number, "completed")
-            db.set_cycle_status(cycle_number, "completed")
-            # Remove the stale join poll too — otherwise its button lingers and
-            # a later press wrongly answers "Цикл уже завершён".
-            own = db.get_cycle_with_message_id(cycle_number)
-            if own and own.get("start_message_id"):
-                try:
-                    await get_bot_instance().delete_message(
-                        chat_id=CHAT_ID, message_id=own["start_message_id"]
-                    )
-                    print(f"[SCHEDULER] Removed join poll (cycle #{cycle_number}, <2 path)")
-                except Exception as e:
-                    print(f"[SCHEDULER] Failed to remove join poll msg {own['start_message_id']}: {e}")
-                db.set_start_message_id(cycle_number, None)
-            db.cleanup_old_pairs()
-            audit_log("pairing_too_few", cycle=cycle_number, participants=len(participants),
-                      poll_removed=bool(own and own.get("start_message_id")))
+            # Persist the notice first; _publish_pending closes the cycle only
+            # after it actually lands (survives restarts / long outages).
+            db.save_pending_publish(cycle_number, [text], [], next_chunk=0, attempts=0,
+                                    next_retry_in=0, kind="notenough")
+            await self._publish_pending(cycle_number)
             return
 
         existing_pairs = db.get_existing_pairs_last_year()
@@ -390,33 +383,14 @@ class CycleScheduler:
 
         chunks = _split_into_chunks(header, pair_lines, tail)
 
-        async def _send_chunk(text):
-            for parse_mode in ("Markdown", None):
-                try:
-                    await get_bot_instance().send_message(
-                        chat_id=CHAT_ID, text=text, parse_mode=parse_mode, **chat_kwargs()
-                    )
-                    return True
-                except Exception as e:
-                    print(f"[SCHEDULER] Error publishing chunk (parse_mode={parse_mode}): {e}")
-            return False
+        # Persist the exact summary (and per-chunk progress) BEFORE sending so a
+        # network outage — even across a restart — resumes the same publish
+        # instead of recomputing pairs or duplicating already-sent chunks.
+        db.save_pending_publish(cycle_number, chunks, [list(p) for p in pairs],
+                                next_chunk=0, attempts=0, next_retry_in=0)
+        await self._publish_pending(cycle_number)
 
-        sent = True
-        for chunk in chunks:
-            if not await _send_chunk(chunk):
-                sent = False
-                print(f"[SCHEDULER] FAILED chunk for cycle #{cycle_number}:\n{chunk}")
-
-        if sent:
-            for (a, b) in pairs:
-                db.add_pair(cycle_number, a, b)
-            db.set_cycle_status(cycle_number, "published")
-            db.set_entry_status(cycle_number, "published")
-            audit_log("pairing_published", cycle=cycle_number, participants=len(participants),
-                      pairs=len(pairs), solo=1 if solo is not None else 0)
-            await self._schedule_next_cycle(cycle_number)
-
-        # Remove the now-stale "join" poll for this finished cycle.
+        # Registration is closed either way: drop the stale join poll and prune.
         own = db.get_cycle_with_message_id(cycle_number)
         if own and own.get("start_message_id"):
             try:
@@ -429,6 +403,89 @@ class CycleScheduler:
             db.set_start_message_id(cycle_number, None)
 
         db.cleanup_old_pairs()
+
+    async def _publish_pending(self, cycle_number: int):
+        """Drive a stored pair-summary publish from its recorded progress.
+
+        Sends remaining chunks with an in-process retry; on persistent failure
+        stores a backoff so the periodic tick (and a restart) resume it later.
+        Only when every chunk is delivered are pairs recorded and the cycle
+        marked published — so a half-published summary never locks the cycle."""
+        from bot import CHAT_ID, get_bot_instance, chat_kwargs
+        from storage import Database
+        db = Database()
+        pending = db.get_pending_publish(cycle_number)
+        if not pending:
+            return
+        chunks, pairs = pending["chunks"], pending["pairs"]
+        next_chunk, attempts = pending["next_chunk"], pending["attempts"]
+
+        async def _send_once(text):
+            for parse_mode in ("Markdown", None):
+                try:
+                    await get_bot_instance().send_message(
+                        chat_id=CHAT_ID, text=text, parse_mode=parse_mode, **chat_kwargs()
+                    )
+                    return True
+                except Exception as e:
+                    print(f"[SCHEDULER] Error publishing chunk (parse_mode={parse_mode}): {e}")
+            return False
+
+        while next_chunk < len(chunks):
+            sent = False
+            for delay in (0, 3, 10, 30):
+                if delay:
+                    await asyncio.sleep(delay)
+                if await _send_once(chunks[next_chunk]):
+                    sent = True
+                    break
+            if not sent:
+                attempts += 1
+                backoff = min(60 * (2 ** (attempts - 1)), 1800)  # 60s..30min
+                db.save_pending_publish(cycle_number, chunks, [list(p) for p in pairs],
+                                        next_chunk=next_chunk, attempts=attempts,
+                                        next_retry_in=backoff, kind=pending["kind"])
+                audit_log("pairing_publish_pending", cycle=cycle_number, kind=pending["kind"],
+                          chunk=next_chunk, total=len(chunks), attempts=attempts, retry_in=backoff)
+                return
+            next_chunk += 1
+            db.save_pending_publish(cycle_number, chunks, [list(p) for p in pairs],
+                                    next_chunk=next_chunk, attempts=attempts, next_retry_in=0,
+                                    kind=pending["kind"])
+
+        if pending["kind"] == "notenough":
+            # Only close the cycle after the 'no pair / empty' notice landed,
+            # so no one presses a stale button into a completed cycle unseen.
+            db.set_cycle_status(cycle_number, "completed")
+            db.set_entry_status(cycle_number, "completed")
+            own = db.get_cycle_with_message_id(cycle_number)
+            if own and own.get("start_message_id"):
+                try:
+                    await get_bot_instance().delete_message(
+                        chat_id=CHAT_ID, message_id=own["start_message_id"]
+                    )
+                except Exception as e:
+                    print(f"[SCHEDULER] Failed to remove join poll msg {own['start_message_id']}: {e}")
+                db.set_start_message_id(cycle_number, None)
+            db.delete_pending_publish(cycle_number)
+            db.cleanup_old_pairs()
+            audit_log("pairing_too_few_published", cycle=cycle_number)
+            return
+
+        for (a, b) in pairs:
+            db.add_pair(cycle_number, a, b)
+        db.set_cycle_status(cycle_number, "published")
+        db.set_entry_status(cycle_number, "published")
+        db.delete_pending_publish(cycle_number)
+        audit_log("pairing_published", cycle=cycle_number, pairs=len(pairs))
+        await self._schedule_next_cycle(cycle_number)
+
+    async def _retry_due_publishes(self):
+        """Periodic tick: re-drive any pair-summary publish whose backoff elapsed."""
+        from storage import Database
+        db = Database()
+        for cycle_number in db.get_due_pending_publishes():
+            await self._publish_pending(cycle_number)
 
     async def _schedule_next_cycle(self, cycle_number: int):
         """Sliding-window extension for a repeating series.
@@ -840,10 +897,21 @@ class CycleScheduler:
         # /schedule calls can register jobs into a running scheduler.
         self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
         self.scheduler.start()
+        if not paused:
+            # Periodically resume any pair-summary publish that failed earlier
+            # due to a network outage (also covers a restart during the outage).
+            if not any(j.id == "pairing_publish_retry" for j in self.scheduler.get_jobs()):
+                self.scheduler.add_job(
+                    func=self._retry_due_publishes,
+                    trigger=IntervalTrigger(minutes=1),
+                    id="pairing_publish_retry",
+                    misfire_grace_time=_MISFIRE_GRACE,
+                )
         jobs = [j.id for j in self.scheduler.get_jobs()]
         print(f"[SCHEDULER] Started with {len(entries) if entries else 0} entries, {len(jobs)} jobs: {jobs}")
 
         await self._sweep_orphan_polls()
+        await self._retry_due_publishes()
 
     async def _sweep_orphan_polls(self):
         """Delete join polls left in the chat by cycles that already
