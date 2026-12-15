@@ -1,3 +1,4 @@
+import asyncio
 import random
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -254,13 +255,23 @@ class CycleScheduler:
             [InlineKeyboardButton(text="Участвую!", callback_data=f"join_{cycle_number}")]
         ])
         text = f"🎲 *Random Coffee #{cycle_number}* — новый цикл!\n\nХочешь участвовать? Жми кнопку 👇\n\nНажимая кнопку, вы соглашаетесь на публикацию вашего @username в чате"
-        try:
-            msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb, **chat_kwargs())
-            db.set_start_message_id(cycle_number, msg.message_id)
-            db.set_entry_status(cycle_number, "active")
-            audit_log("poll_published", cycle=cycle_number, message_id=msg.message_id, join_start=entry.get("join_start") if entry else None)
-        except Exception as e:
-            print(f"[SCHEDULER] Error sending start message: {e}")
+        # The one-shot DateTrigger does not retry, so a transient network
+        # failure at the exact trigger time used to strand the cycle in
+        # 'upcoming' forever. Retry a few times with backoff instead.
+        last_err = None
+        for attempt, delay in enumerate((0, 5, 15, 45), start=1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                msg = await get_bot_instance().send_message(chat_id=CHAT_ID, text=text, parse_mode="Markdown", reply_markup=kb, **chat_kwargs())
+                db.set_start_message_id(cycle_number, msg.message_id)
+                db.set_entry_status(cycle_number, "active")
+                audit_log("poll_published", cycle=cycle_number, message_id=msg.message_id, join_start=entry.get("join_start") if entry else None, attempts=attempt)
+                return
+            except Exception as e:
+                last_err = e
+                print(f"[SCHEDULER] Error sending start message (try {attempt}): {e}")
+        audit_log("poll_publish_failed", cycle=cycle_number, error=str(last_err))
 
     async def execute_pairing(self, cycle_number: int):
         from bot import CHAT_ID, get_bot_instance, chat_kwargs
