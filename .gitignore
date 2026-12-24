@@ -6,3 +6,4 @@ __pycache__/
 bot_data/
 .env
 diagnose.py
+.DS_Store

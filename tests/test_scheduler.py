@@ -623,3 +623,174 @@ class TestMissedJobAlert:
         import scheduler as sc
         text = sc._missed_alert_text("weird", "weird", None, None, "??")
         assert "/list-schedule" in text
+
+
+class TestCatchUpMissed:
+    """After a long outage (>6h misfire grace) the past-dated one-shot triggers
+    are dropped by APScheduler. At restart they must be re-driven manually,
+    without touching the stored grid dates and without recovering triggers that
+    are still inside the grace window (those fire by themselves)."""
+
+    class _FakeMsg:
+        message_id = 999
+
+    class _FakeBot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, *a, **k):
+            self.sent.append(k.get("text"))
+            return TestCatchUpMissed._FakeMsg()
+
+        async def delete_message(self, *a, **k):
+            return True
+
+    def _patch_bot(self):
+        import bot as botmod
+        fb = self._FakeBot()
+        botmod.get_bot_instance = lambda: fb
+        botmod.CHAT_ID = -100
+        return fb
+
+    def test_late_registration_for_upcoming_cycle(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(hours=8)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(hours=2)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+            db.create_cycle(1, join, pairs)
+
+            fb = self._patch_bot()
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._catch_up_missed())
+
+            assert db.get_entry(1)["status"] == "active"
+            assert fb.sent and "Random Coffee #1" in fb.sent[0]
+            # stored dates untouched — no drift
+            assert db.get_entry(1)["join_start"] == join
+            assert db.get_entry(1)["pairs_time"] == pairs
+        finally:
+            _cleanup()
+
+    def test_lost_pairing_for_active_cycle(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() - timedelta(hours=8)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+            db.create_cycle(1, join, pairs)
+            db.set_entry_status(1, "active")
+            db.add_participant(1, 111, "alice")
+            db.add_participant(1, 222, "bob")
+
+            fb = self._patch_bot()
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._catch_up_missed())
+
+            assert db.get_entry(1)["status"] == "published"
+            assert (111, 222) in db.get_existing_pairs_last_year()
+            assert fb.sent and "Random Coffee #1" in fb.sent[0]
+        finally:
+            _cleanup()
+
+    def test_within_grace_not_recovered(self):
+        # 1h late is inside the 6h misfire grace — APScheduler fires it itself;
+        # catch-up must not double-run.
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(hours=2)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() - timedelta(hours=1)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+            db.create_cycle(1, join, pairs)
+            db.set_entry_status(1, "active")
+            db.add_participant(1, 111, "alice")
+            db.add_participant(1, 222, "bob")
+
+            fb = self._patch_bot()
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._catch_up_missed())
+
+            assert db.get_entry(1)["status"] == "active"
+            assert fb.sent == []
+        finally:
+            _cleanup()
+
+    def test_overdue_upcoming_cycle_pairs_and_completes(self):
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(hours=30)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() - timedelta(hours=8)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 0)
+            db.create_cycle(1, join, pairs)
+
+            fb = self._patch_bot()
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._catch_up_missed())
+
+            assert db.get_entry(1)["status"] == "completed"
+            assert fb.sent and "никто не зарегистрировался" in fb.sent[0]
+        finally:
+            _cleanup()
+
+    def test_series_extension_after_catchup_keeps_grid(self):
+        # Cycle #1 pairs were 8h ago, registration 30h ago, repeat 7 days.
+        # After the recovered publish, cycle #2 must land exactly on the
+        # stored grid (+7 days from #1's dates), not rolled any further.
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(hours=30)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() - timedelta(hours=8)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 7)
+            db.create_cycle(1, join, pairs)
+            db.set_entry_status(1, "active")
+            db.add_participant(1, 111, "alice")
+            db.add_participant(1, 222, "bob")
+
+            self._patch_bot()
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s._catch_up_missed())
+
+            assert db.get_entry(1)["status"] == "published"
+            e2 = db.get_entry(2)
+            assert e2 is not None
+            want_join = sc._parse_dt(join) + timedelta(days=7)
+            want_pairs = sc._parse_dt(pairs) + timedelta(days=7)
+            assert e2["join_start"] == want_join.strftime("%d.%m.%Y %H:%M")
+            assert e2["pairs_time"] == want_pairs.strftime("%d.%m.%Y %H:%M")
+        finally:
+            _cleanup()
+
+    def test_add_job_restore_without_advance_keeps_dates(self):
+        # The restart path restores upcoming entries with advance=False so a
+        # long outage never rolls the stored series grid by +N intervals.
+        import scheduler as sc
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        db = _fresh_db()
+        try:
+            join = (datetime.now() - timedelta(hours=8)).strftime("%d.%m.%Y %H:%M")
+            pairs = (datetime.now() + timedelta(hours=2)).strftime("%d.%m.%Y %H:%M")
+            db.add_schedule_entry(1, join, pairs, 7)
+
+            s = sc.CycleScheduler()
+            s.scheduler = AsyncIOScheduler()
+            asyncio.run(s.add_job_for_cycle(1, join, pairs, 7, advance=False))
+
+            assert db.get_entry(1)["join_start"] == join
+            assert {"start_1", "pairing_1"} <= {j.id for j in s.scheduler.get_jobs()}
+        finally:
+            _cleanup()

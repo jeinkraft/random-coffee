@@ -886,11 +886,16 @@ class CycleScheduler:
                         )
                 else:
                     if not paused:
+                        # advance=False: a series cycle's dates are fixed on
+                        # its grid — rolling them forward here drifted whole
+                        # series by +N intervals after long outages. Past-dated
+                        # triggers are handled by _catch_up_missed instead.
                         await self.add_job_for_cycle(
                             entry["cycle_number"],
                             entry["join_start"],
                             entry["pairs_time"],
                             entry["repeat_interval_days"],
+                            advance=False,
                         )
 
         # Always start the scheduler, even with zero jobs, so that later
@@ -910,8 +915,83 @@ class CycleScheduler:
         jobs = [j.id for j in self.scheduler.get_jobs()]
         print(f"[SCHEDULER] Started with {len(entries) if entries else 0} entries, {len(jobs)} jobs: {jobs}")
 
+        if not paused:
+            await self._catch_up_missed()
         await self._sweep_orphan_polls()
         await self._retry_due_publishes()
+
+    async def _catch_up_missed(self):
+        """Recover triggers whose window elapsed while the process was down.
+
+        Without this, APScheduler drops past-dated one-shot jobs (misfire) and
+        a series silently stalls: a missed pairing never runs, so the sliding
+        window never advances. We instead run the missed action now, keeping the
+        series on its original grid (next cycles derive from the stored dates).
+
+        Only triggers whose delay exceeds misfire_grace_time are recovered here:
+        anything still inside the grace window APScheduler fires by itself, and
+        touching both paths would duplicate the poll/pairs message."""
+        from storage import Database
+        db = Database()
+        now = datetime.now()
+        for entry in db.get_incomplete_entries():
+            cn = entry["cycle_number"]
+            try:
+                join_dt = _parse_dt(entry["join_start"])
+                pairs_dt = _parse_dt(entry["pairs_time"])
+            except (ValueError, KeyError):
+                continue
+
+            pairs_expired = (now - pairs_dt).total_seconds() > _MISFIRE_GRACE
+            join_expired = (now - join_dt).total_seconds() > _MISFIRE_GRACE
+
+            if entry["status"] == "active":
+                # Registration opened but the pairing trigger was dropped while
+                # we were down. Recover it (resuming an in-flight publish if one
+                # was already stored before the outage).
+                if pairs_expired:
+                    print(f"[SCHEDULER] Catch-up: running lost pairing for active cycle #{cn} "
+                          f"(was due {entry['pairs_time']})")
+                    audit_log("catch_up_pairing", cycle=cn, was_due=entry["pairs_time"])
+                    await self._drop_job(f"pairing_{cn}")
+                    await self._drop_job(f"start_{cn}")
+                    await self._publish_and_close_or_pair(cn)
+            elif entry["status"] == "upcoming":
+                if join_expired and not pairs_expired:
+                    # Registration window partially elapsed but pairs are still
+                    # ahead: open the poll late so people can still join, and
+                    # keep the (future) pairing trigger untouched.
+                    print(f"[SCHEDULER] Catch-up: opening late registration for cycle #{cn} "
+                          f"(start was {entry['join_start']}, pairs at {entry['pairs_time']})")
+                    audit_log("catch_up_start", cycle=cn, was_due=entry["join_start"])
+                    await self._drop_job(f"start_{cn}")
+                    await self.send_start_message(cn)
+                elif pairs_expired:
+                    # Both windows gone while offline: pair whoever managed to
+                    # register and close the cycle properly.
+                    print(f"[SCHEDULER] Catch-up: pairing overdue cycle #{cn} "
+                          f"(pairs were due {entry['pairs_time']})")
+                    audit_log("catch_up_pairing_overdue", cycle=cn, was_due=entry["pairs_time"])
+                    await self._drop_job(f"start_{cn}")
+                    await self._drop_job(f"pairing_{cn}")
+                    await self._publish_and_close_or_pair(cn)
+
+    async def _drop_job(self, job_id: str):
+        try:
+            if self.scheduler and self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+        except Exception:
+            pass
+
+    async def _publish_and_close_or_pair(self, cycle_number: int):
+        """Run pairing recovery: resume an in-flight publish if one exists,
+        otherwise compute and publish pairs normally."""
+        from storage import Database
+        db = Database()
+        if db.get_pending_publish(cycle_number):
+            await self._publish_pending(cycle_number)
+        else:
+            await self.execute_pairing(cycle_number)
 
     async def _sweep_orphan_polls(self):
         """Delete join polls left in the chat by cycles that already
